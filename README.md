@@ -28,13 +28,14 @@ Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-s
 | `DATABASE_URL` | pgx connection string. Use TLS and a dedicated schema/role outside local tests. Startup applies `schema.sql` (`CREATE IF NOT EXISTS`). |
 | `GITHUB_APP_ID` | Numeric App ID for signing short-lived RS256 JWTs. |
 | `GITHUB_PRIVATE_KEY_FILE` | Absolute path to a read-only RSA PEM (PKCS#1 or PKCS#8). Make readable by the service UID, 10001 in Compose. |
+| `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables dashboard and inventory. |
 | `WEBHOOK_SECRET` | Random shared secret, at least 16 bytes; use 32+ random bytes. |
 | `POSTGRES_PASSWORD`, `DOOV_CONFIG` | Compose local URL-safe password and optional host policy path. |
 | `DOOV_TEST_DATABASE_URL` | Opt-in integration tests only. |
 
 After supplying those values for a **test** installation, run `go run . -config local.yaml` or `DOOV_CONFIG=./local.yaml docker compose --profile app up --build`. Compose binds loopback and deliberately has no Docker control socket, agent image or model proxy. It supports advisory webhook/database testing. Keep secrets outside the build context; never commit private keys, populated environment files or database dumps.
 
-Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic inventory scan: existing PRs need a new event or `/doov retry`.
+Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard scans inventory for display only.
 
 ## GitHub setup and trust
 
@@ -107,3 +108,13 @@ Before advancing, Doov refetches the candidate, verifies membership ancestry, re
 **Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access. The supplied schema bootstraps a new database; future schema changes need migrations.
 
 The entrypoint test substitutes a local CLI fixture and verifies arguments, stdin handling and NDJSON. The Docker build, restricted network, real provider/key access, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
+
+
+
+## Dashboard (optional)
+
+Set `DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)"` in the service environment (or your secret manager), then open `/dashboard` on the same Doov server. No user accounts, extra process or new database are needed. An unset key disables all dashboard endpoints; keys shorter than 32 bytes are rejected. Use HTTPS (WSS for the WebSocket); only direct loopback HTTP is allowed for local cookie development. Configure your reverse proxy to support WebSocket upgrades and preserve the public Host header. Never log request bodies or cookies.
+
+Login exchanges the key for a signed, HttpOnly, SameSite=Strict session cookie valid for 12 hours; the raw key is never sent to JavaScript or stored in PostgreSQL. Rotating the key and restarting invalidates sessions. Login attempts are capped at ten per minute per connection IP (behind a proxy this may be shared). The dashboard has no merge or repair controls. Anyone holding the key can read configured repository metadata and run results, including code evidence; restrict access accordingly.
+
+A separate read-only GitHub token initially reads all open and unmerged closed PRs, plus merges from the last seven days; then refreshes open and recently updated closed PRs roughly every 30 seconds per inventory cycle, with stale/error indicators. It does not admit work into the engine. It displays every open PR including drafts, PRs targeting other branches, and PRs not yet reviewed. The review state is tied to the current head/base. Recently merged PRs show **at most 10 and only those merged within seven days** (globally or within the selected repository). Non-merged PRs, runs and jobs have independent 25-entry pages. Authenticated WebSockets push changed database snapshots every two seconds, preserve filters/pages, and reconnect automatically; live review state depends on the worker transaction having committed. Long-running or failed jobs are visible separately. The GitHub inventory may lag until its next refresh. No historical merge beyond seven days is displayed.

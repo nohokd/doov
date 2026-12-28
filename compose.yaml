@@ -25,6 +25,7 @@ services:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/app.pem
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      DASHBOARD_ACCESS_KEY: ${DASHBOARD_ACCESS_KEY:-}
     volumes:
       - ${GITHUB_PRIVATE_KEY_FILE:-./app.pem}:/run/secrets/app.pem:ro
       - ${DOOV_CONFIG:-./doov.yaml}:/app/doov.yaml:ro
@@ -32,3 +33,4 @@ services:
       - "127.0.0.1:8080:8080"
 volumes:
   pg: {}
+
