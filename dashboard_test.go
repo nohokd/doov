@@ -1,0 +1,244 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestDashboardAuth(t *testing.T) {
+	key := strings.Repeat("k", 32)
+	d, e := newDashboard(&Service{}, key)
+	must(t, e)
+	if _, e = newDashboard(&Service{}, "short"); e == nil {
+		t.Fatal("short key")
+	}
+	mux := http.NewServeMux()
+	d.register(mux)
+	req := func(method, path, body, origin string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "https://doov.example"+path, strings.NewReader(body))
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	for _, path := range []string{"/dashboard/data", "/dashboard/ws"} {
+		if w := req("GET", path, "", "https://doov.example", nil); w.Code != 401 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	if w := req("GET", "/dashboard", "", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "Dashboard access key") {
+		t.Fatal("login page")
+	}
+	if w := req("POST", "/dashboard/login", "key="+key, "https://evil.example", nil); w.Code != 403 {
+		t.Fatal("CSRF", w.Code)
+	}
+	if w := req("POST", "/dashboard/login", "key=wrong", "https://doov.example", nil); w.Code != 401 {
+		t.Fatal("wrong key", w.Code)
+	}
+	w := req("POST", "/dashboard/login", "key="+key, "https://doov.example", nil)
+	if w.Code != 303 || len(w.Result().Cookies()) != 1 || strings.Contains(w.Header().Get("Set-Cookie"), key) {
+		t.Fatal("login failure")
+	}
+	c := w.Result().Cookies()[0]
+	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/dashboard" {
+		t.Fatal("unsafe cookie")
+	}
+	if w = req("GET", "/dashboard", "", "", c); !strings.Contains(w.Body.String(), "Pull request control room") {
+		t.Fatal("authorized page")
+	}
+	if w = req("GET", "/dashboard/ws", "", "https://evil.example", c); w.Code != 403 {
+		t.Fatal("cross-origin websocket", w.Code)
+	}
+	expired, e := d.token(time.Now().Add(-time.Second))
+	must(t, e)
+	for _, v := range []string{expired, c.Value + "x"} {
+		bad := *c
+		bad.Value = v
+		if w = req("GET", "/dashboard/data", "", "", &bad); w.Code != 401 {
+			t.Fatal("invalid session accepted")
+		}
+	}
+	rotated, e := newDashboard(&Service{}, strings.Repeat("r", 32))
+	must(t, e)
+	r := httptest.NewRequest("GET", "https://doov.example/dashboard", nil)
+	r.AddCookie(c)
+	if _, ok := rotated.session(r); ok {
+		t.Fatal("rotation did not invalidate")
+	}
+	if w = req("POST", "/dashboard/logout", "", "https://doov.example", c); w.Code != 303 || w.Result().Cookies()[0].MaxAge >= 0 {
+		t.Fatal("logout")
+	}
+	for i := 0; i < 8; i++ {
+		req("POST", "/dashboard/login", "key=bad", "https://doov.example", nil)
+	}
+	if w = req("POST", "/dashboard/login", "key=bad", "https://doov.example", nil); w.Code != 429 {
+		t.Fatal("rate limit", w.Code)
+	}
+}
+
+func TestDashboardInventory(t *testing.T) {
+	old := client
+	defer func() { client = old }()
+	now := time.Now().UTC()
+	calls := 0
+	makePR := func(n int, state string, updated time.Time) inventoryPR {
+		p := inventoryPR{Number: n, State: state, Title: "PR", UpdatedAt: updated}
+		p.Head.SHA = head
+		p.Base.Ref = "master"
+		return p
+	}
+	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method != "GET" || r.URL.Path != "/repos/org/r/pulls" {
+			t.Fatal(r.Method, r.URL.Path)
+		}
+		q := r.URL.Query()
+		var rows []inventoryPR
+		switch q.Get("state") {
+		case "open":
+			if q.Get("page") == "1" {
+				for i := 1; i <= 100; i++ {
+					rows = append(rows, makePR(i, "open", now.Add(-30*24*time.Hour)))
+				}
+			} else {
+				rows = append(rows, makePR(101, "open", now))
+			}
+		case "closed":
+			p := makePR(102, "closed", now)
+			p.MergedAt = &now
+			rows = []inventoryPR{p, makePR(103, "closed", now.Add(-8*24*time.Hour))}
+		}
+		b, e := json.Marshal(rows)
+		must(t, e)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})}
+	all, e := (github{repo: "org/r"}).inventory(t.Context(), now, false)
+	must(t, e)
+	if len(all) != 102 || all[102].MergedAt == nil || calls != 3 {
+		t.Fatal(len(all), calls)
+	}
+	all, e = (github{repo: "org/r"}).inventory(t.Context(), now, true)
+	must(t, e)
+	if len(all) != 103 || all[103].State != "closed" {
+		t.Fatal("old unmerged PR missing")
+	}
+}
+
+func TestDashboardPostgres(t *testing.T) {
+	dsn := os.Getenv("DOOV_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set DOOV_TEST_DATABASE_URL")
+	}
+	ctx := context.Background()
+	cfg, e := pgxpool.ParseConfig(dsn)
+	must(t, e)
+	name := fmt.Sprintf("test_dashboard_%d", os.Getpid())
+	cfg.ConnConfig.RuntimeParams["search_path"] = name
+	db, e := pgxpool.NewWithConfig(ctx, cfg)
+	must(t, e)
+	defer db.Close()
+	_, e = db.Exec(ctx, "create schema "+name)
+	must(t, e)
+	defer db.Exec(ctx, "drop schema "+name+" cascade")
+	_, e = db.Exec(ctx, schema)
+	must(t, e)
+	repo := "example/project"
+	s := Service{db: db, Config: Config{Repos: map[string]Policy{repo: {Target: "master"}, "example/other": {Target: "develop"}}}}
+	d, e := newDashboard(&s, strings.Repeat("k", 32))
+	must(t, e)
+	_, e = db.Exec(ctx, `insert into repos values($1),('removed/private')`, repo)
+	must(t, e)
+	for i := 1; i <= 27; i++ {
+		_, e = db.Exec(ctx, `insert into dashboard_prs values($1,$2,'title','open',$3,$4,$5,'master','feature/x',now()-$2::int*interval '1 second',null)`, repo, i, i == 2, head, base)
+		must(t, e)
+		_, e = db.Exec(ctx, `insert into runs(repo,num,head,base,role,result) values($1,$2,$3,$4,'review', '{"ok":true}')`, repo, i, head, base)
+		must(t, e)
+		_, e = db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values($1,$2::int,'review',$2::int::text,'{}')`, repo, i)
+		must(t, e)
+	}
+	snapshot := Snapshot{Num: 1, Head: head, Base: base, Branch: "feature/x", Target: "master", Source: repo, Ready: true}
+	_, e = db.Exec(ctx, `insert into prs(repo,num,snapshot,status) values($1,1,$2,'OK')`, repo, snapshot)
+	must(t, e)
+	_, e = db.Exec(ctx, `insert into candidates(repo,target,members,state) values($1,'master',$2,'testing')`, repo, []Snapshot{snapshot})
+	must(t, e)
+	for i := 30; i < 44; i++ {
+		_, e = db.Exec(ctx, `insert into dashboard_prs values($1,$2,'merge','closed',false,$3,$4,'master','feature/m',now(),now()-($2::int-30)*interval '1 hour')`, repo, i, head, base)
+		must(t, e)
+	}
+	_, e = db.Exec(ctx, `insert into dashboard_prs values($1,50,'old merge','closed',false,$2,$3,'master','feature/m',now(),now()-interval '8 days'),('removed/private',1,'secret','open',false,$2,$3,'master','private',now(),null)`, repo, head, base)
+	must(t, e)
+	a, e := d.load(ctx, dashboardQuery{PRPage: 1, RunPage: 1, JobPage: 1})
+	must(t, e)
+	if a.PRCount != 27 || len(a.PRs) != 25 || a.RunCount != 27 || len(a.Runs) != 25 || len(a.Jobs) != 25 || len(a.Merged) != 10 {
+		t.Fatalf("wrong pagination: %d %d %d %d %d", a.PRCount, len(a.PRs), len(a.Runs), len(a.Jobs), len(a.Merged))
+	}
+	if a.PRs[0].Status != "candidate CI" || a.PRs[1].Status != "draft" || a.Merged[0].Num != 30 || a.Merged[9].Num != 39 {
+		t.Fatalf("status or merge ordering: %+v %+v", a.PRs[:2], a.Merged)
+	}
+	b, e := d.load(ctx, dashboardQuery{Repo: repo, PRPage: 2, RunPage: 2, JobPage: 2})
+	must(t, e)
+	if len(b.PRs) != 2 || len(b.Runs) != 2 || len(b.Jobs) != 2 {
+		t.Fatal("page two")
+	}
+	b, e = d.load(ctx, dashboardQuery{Repo: "example/other", PRPage: 1, RunPage: 1, JobPage: 1})
+	must(t, e)
+	if b.PRCount != 0 || len(b.Merged) != 0 {
+		t.Fatal("repo filter")
+	}
+	// Removing recent rows must not cause an older merge to fill the list.
+	_, e = db.Exec(ctx, `delete from dashboard_prs where num between 31 and 43`)
+	must(t, e)
+	b, e = d.load(ctx, dashboardQuery{Repo: repo, PRPage: 1, RunPage: 1, JobPage: 1})
+	must(t, e)
+	if len(b.Merged) != 1 || b.Merged[0].Num != 30 {
+		t.Fatal("seven-day cutoff")
+	}
+	mux := http.NewServeMux()
+	d.register(mux)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	location, e := url.Parse(server.URL)
+	must(t, e)
+	token, e := d.token(time.Now().Add(time.Hour))
+	must(t, e)
+	dest := "ws://" + location.Host + "/dashboard/ws?repo=example%2Fproject"
+	headers := http.Header{"Origin": []string{server.URL}, "Cookie": []string{dashboardCookie + "=" + token}}
+	c, _, e := websocket.DefaultDialer.Dial(dest, headers)
+	must(t, e)
+	defer c.Close()
+	must(t, c.SetReadDeadline(time.Now().Add(8*time.Second)))
+	var initial dashboardData
+	must(t, c.ReadJSON(&initial))
+	if initial.PRs[0].Status != "candidate CI" {
+		t.Fatal("initial websocket")
+	}
+	_, e = db.Exec(ctx, `update prs set status='HUMAN_NEEDED' where repo=$1 and num=1`, repo)
+	must(t, e)
+	var changed dashboardData
+	must(t, c.ReadJSON(&changed))
+	if changed.PRs[0].Status != "HUMAN_NEEDED" {
+		t.Fatal("live status not pushed")
+	}
+	_, e = db.Exec(ctx, `update dashboard_prs set head=$2 where repo=$1 and num=1`, repo, strings.Repeat("c", 40))
+	must(t, e)
+	must(t, c.ReadJSON(&changed))
+	if changed.PRs[0].Status != "not reviewed" {
+		t.Fatal("stale verdict displayed")
+	}
+}

@@ -127,6 +127,10 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
+	dashboardKey := os.Getenv("DASHBOARD_ACCESS_KEY")
+	if dashboardKey != "" && len(dashboardKey) < 32 {
+		log.Fatal("DASHBOARD_ACCESS_KEY must contain at least 32 bytes")
+	}
 	if *validate {
 		fmt.Println("valid")
 		return
@@ -155,6 +159,14 @@ func main() {
 		go s.worker(ctx)
 	}
 	mux := http.NewServeMux()
+	if dashboardKey != "" {
+		d, err := newDashboard(&s, dashboardKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		d.register(mux)
+		go d.inventoryLoop(ctx)
+	}
 	mux.HandleFunc("POST /webhook", s.webhook)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if s.db.Ping(r.Context()) != nil {

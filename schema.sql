@@ -30,3 +30,15 @@ create table if not exists candidates(
  state text default 'building',created timestamptz default now()
 );
 create unique index if not exists one_candidate on candidates(repo,target) where state in ('building','testing');
+
+
+
+-- Read-only dashboard inventory; these tables never authorize a merge.
+create table if not exists dashboard_prs(
+ repo text not null,num int not null,title text not null,github_state text not null,
+ draft boolean not null,head text not null,base text not null,target text not null,
+ branch text not null,updated timestamptz not null,merged_at timestamptz,
+ primary key(repo,num)
+);
+create index if not exists dashboard_recent_merge on dashboard_prs(repo,merged_at desc) where merged_at is not null;
+create table if not exists dashboard_sync(repo text primary key,synced timestamptz,error text not null default '');
