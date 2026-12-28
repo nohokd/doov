@@ -90,13 +90,20 @@ func (g github) call(ctx context.Context, method, path string, in, out any) erro
 	return nil
 }
 func (s *Service) login(ctx context.Context, repo string) (github, error) {
+	return s.loginPermissions(ctx, repo, nil)
+}
+func (s *Service) loginPermissions(ctx context.Context, repo string, permissions object) (github, error) {
 	jwt, e := s.jwt()
 	if e != nil {
 		return github{}, e
 	}
 	g := github{token: jwt}
 	var r struct{ Token string }
-	e = g.call(ctx, "POST", fmt.Sprintf("/app/installations/%d/access_tokens", s.Repos[repo].Installation), object{"repositories": []string{strings.Split(repo, "/")[1]}}, &r)
+	payload := object{"repositories": []string{strings.Split(repo, "/")[1]}}
+	if permissions != nil {
+		payload["permissions"] = permissions
+	}
+	e = g.call(ctx, "POST", fmt.Sprintf("/app/installations/%d/access_tokens", s.Repos[repo].Installation), payload, &r)
 	if e == nil && r.Token == "" {
 		e = errors.New("empty installation token")
 	}

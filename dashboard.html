@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Doov · Control room</title><link rel="stylesheet" href="/dashboard/ui.css"><script src="/dashboard/ui.js" defer></script></head>
+<body>
+<header><div class="brand"><span class="logo">D</span> DOOV <span class="muted">/ Control room</span></div><div class="header-right"><span id="connection" class="pill">Connecting…</span><form method="post" action="/dashboard/logout"><button class="secondary">Sign out</button></form></div></header>
+<main>
+<section class="intro"><div><p class="eyebrow">THE MOAT / LIVE OPERATIONS</p><h1>Pull request control room</h1><p class="muted">Review, repair and merge activity across your repositories.</p></div><label class="filter">Repository<select id="repo"><option value="">All repositories</option></select></label></section>
+<div id="inventory" class="notice" role="status">Waiting for repository inventory…</div>
+<section class="stats" aria-label="Summary"><article><p>Visible non-merged PRs</p><strong id="pr-count">—</strong></article><article><p>Recent merges · max 10</p><strong id="merged-count">—</strong></article><article><p>Run history</p><strong id="run-count">—</strong></article><article><p>Jobs</p><strong id="job-count">—</strong></article></section>
+<section class="panel"><div class="section-title"><div><h2>Pull requests</h2><p>All open and unmerged closed PRs.</p></div><div class="pagination" id="prs-pager"><button data-page="prs" data-delta="-1">←</button><span></span><button data-page="prs" data-delta="1">→</button></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Repair rounds</th><th>Updated</th></tr></thead><tbody id="prs"></tbody></table></div></section>
+<section class="panel"><div class="section-title"><div><h2>Recently merged</h2><p>At most 10 merged PRs in the past seven days, newest first.</p></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Merged</th></tr></thead><tbody id="merged"></tbody></table></div></section>
+<section class="panel"><div class="section-title"><div><h2>Run logs</h2><p>Reviews, repairs, challenges, queue decisions and escalations.</p></div><div class="pagination" id="runs-pager"><button data-page="runs" data-delta="-1">←</button><span></span><button data-page="runs" data-delta="1">→</button></div></div><div id="runs" class="logs"></div></section>
+<section class="panel"><div class="section-title"><div><h2>Background jobs</h2><p>Waiting, running, completed and failed work.</p></div><div class="pagination" id="jobs-pager"><button data-page="jobs" data-delta="-1">←</button><span></span><button data-page="jobs" data-delta="1">→</button></div></div><div class="table-wrap"><table><thead><tr><th>Job</th><th>State</th><th>Attempts</th><th>Due</th><th>Error</th></tr></thead><tbody id="jobs"></tbody></table></div></section>
+<footer>Read-only · Doov's engine remains the sole merge authority.</footer>
+</main>
+</body></html>

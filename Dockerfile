@@ -2,7 +2,7 @@ FROM golang:1.27-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY *.go schema.sql ./
+COPY *.go schema.sql dashboard.html dashboard.js dashboard.css ./
 RUN CGO_ENABLED=0 go build -trimpath -o /doov .
 
 FROM docker:cli AS cli
@@ -15,3 +15,4 @@ COPY doov.yaml .
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["doov"]
+
