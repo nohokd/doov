@@ -1,124 +1,119 @@
 # Doov
 
-A standalone GitHub App for PR review, evidence-backed repair and sequential merge queues. Go, `net/http`, pgx and PostgreSQL. The service owns Git and GitHub operations. Each model invocation gets a fresh sandbox and can only return a proposal.
+AI-powered GitHub PR reviews, repairs and merge queues. Self-hosted, multi-repository, Go + PostgreSQL.
 
-**The example is advisory.** `live: false` allows installation authentication, reads, local Git work, configured inference and database writes. It never posts checks, pushes branches or advances a target. The supplied sandbox is disabled; reviews that reach inference escalate to `HUMAN_NEEDED`. Enabling inference can send repository data to a model even in advisory mode.
+- `OK` → eligible for merge queue; `MUST_FIX` → AI repair/challenge; `HUMAN_NEEDED` → maintainer decision.
+- Drafts are ignored; new commits invalidate old reviews. Three automated repair rounds max.
+- FIFO queue, configurable batches (1–4 PRs), conflict repair, hotfix priority and optional limited emergency bypass.
+- Optional read-only live dashboard at `/dashboard`.
 
-## Local quickstart
+## Setup
 
-Use Go 1.27.5+, Git and PostgreSQL 17+ (or Docker Compose for the local database). No GitHub credentials, Docker daemon or model are needed for the first three commands:
+Start with a disposable repository. **Live writes and inference are disabled by default.** Production Docker/model isolation and real GitHub integration must be tested before enabling auto-merge. See the [operations reference](docs/operations.md) for the full details.
+
+### 1. Create a GitHub App
+
+In [GitHub Apps settings](https://github.com/settings/apps), create an app (e.g. Doov) for your account.
+
+- Set the webhook URL to `https://your-doov-host.example/webhook`; enable webhooks and set a strong random secret (e.g. `openssl rand -hex 32`). Keep that secret.
+- Repository permissions:
+  - **Read:** Metadata, Pull requests, Actions.
+  - **Read & write:** Checks, Issues and Contents for live review, labels and repairs/merges respectively. For advisory-only operation use read access where available.
+- Subscribe to Pull requests, Push, Issue comments, Check run and Workflow run events.
+- Generate a private key (.pem) on the app settings page. Save it securely.
+- Install the App on selected repositories only. Record its numeric **App ID** and **installation ID** (the latter is in the installation settings URL or webhook payload). These are different.
+
+[GitHub App setup docs](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
+
+### 2. Configure Doov
+
+Clone Doov and copy the example configuration:
 
 ```sh
-go run . -validate -config doov.yaml
-go test ./...
-go vet ./...
+git clone https://github.com/nohokd/doov-ai.git
+cd doov
+cp doov.yaml local.yaml
+```
 
+In [doov.yaml](doov.yaml), replace the example repository, installation ID and branch. The target is mandatory; it need not be `main`.
+
+```yaml
+repos:
+  your-account/your-repository:
+    installation: 12345 # GitHub App installation ID
+    target: master      # your actual protected target
+    live: false
+    repair: false
+    repair_prefix: feature/
+    merge: false
+    batch: 1
+    prerequisites:
+      - {name: unit, app: 15368} # replace with actual check name and producer App ID
+    candidate:
+      - {name: integration, app: 15368}
+    allow_skip: []
+```
+
+Use the actual names/producer App IDs from GitHub check runs, not arbitrary status names. Keep the rest of the example configuration. Add more repositories under `repos` as needed.
+
+### 3. Set up CI
+
+- Run prerequisite checks on each PR's **actual head SHA**.
+- Trigger trusted candidate CI on pushes to `doov/candidate-*`, testing that exact commit (`github.sha`).
+- Run full CI after each target push. Check names must be unique; only trust designated CI producers.
+- Run untrusted PR/candidate code without secrets, write tokens, privileged caches or production access.
+
+See [GitHub/CI trust requirements](docs/operations.md#github-setup-and-trust).
+
+### 4. Protect the target branch
+
+In each repository, go to **Settings → Rules → Rulesets → New branch ruleset**. Private repositories require a plan supporting branch rulesets (GitHub Pro, Team or Enterprise Cloud).
+
+1. Create an **Active** ruleset targeting the exact configured branch.
+2. Enable **Restrict updates**. In its bypass list add only your installed Doov GitHub App, with **Always allow** (Doov pushes its tested merge commit directly). Do not add people, admin roles or other bots.
+3. Create a second Active ruleset for that branch with **Restrict deletions** and **Block force pushes**, and no bypass actors. Allow normal merge commits (no linear-history requirement).
+4. Reserve `doov/**` for the Doov App, with a separate branch ruleset restricting creation, updates and deletion to that App.
+5. Test the policy: ordinary developers cannot push or manually merge to the target; Doov can advance it with a normal fast-forward push after reviews and CI pass.
+
+Doov enforces the required `doov/review` and prerequisite checks at the PR head and candidate checks at the combined commit. Do **not** add an incompatible branch rule requiring a GitHub PR-only merge or a PR-head review check on the different candidate SHA. Doov's narrowly scoped writer exception must not bypass force-push/deletion protection. [GitHub rulesets guide](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository).
+
+### 5. Start the service
+
+On a trusted host with Go 1.27.5+, Git and Docker, start a local PostgreSQL database (or use your own PostgreSQL 17+ instance):
+
+```sh
 export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d --wait postgres
 export DATABASE_URL="postgres://doov:$POSTGRES_PASSWORD@127.0.0.1:55432/doov?sslmode=disable"
-DOOV_TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 -v ./...
+export GITHUB_APP_ID=12345 # replace with App ID
+export GITHUB_PRIVATE_KEY_FILE=/secure/path/app.pem
+export WEBHOOK_SECRET='<same secret configured in GitHub>'
+export DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)" # optional
+go run . -validate -config local.yaml
+go run . -config local.yaml
 ```
 
-Use a disposable local database for tests. `TestPostgres` creates and drops a separate schema. Tests use synthetic webhook bodies, HTTP fixtures and temporary Git histories; they never call GitHub, push a ref or run a model. Database tests cover delivery deduplication, claims, lease expiry, draft invalidation, FIFO and priority, splitting, investigation and independent challenge verification. Other tests cover guards, conflict detection, output validation, exact snapshots, permission levels and the pre-push guard.
+For an external database use TLS. Store credentials in your deployment's secret manager, never in Git. Expose port 8080 through an HTTPS reverse proxy with WebSocket upgrades. Check `GET /health`, inspect webhook deliveries and open `/dashboard` with the access key. The example Compose app profile is for advisory testing only; it does **not** include agent execution.
 
-Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-sensitive `owner/repository`, installation ID (distinct from App ID), target and gate names. The **operator** controls this file. Unknown keys, multiple YAML documents, invalid limits, missing live sandbox configuration and merge without candidate checks are rejected. One target per repository. Restart to change policy; drain work and re-review existing heads when changing trust, gates or moving from advisory to live. Use separate databases for different environments.
+### 6. Enable AI and live operation
 
-| Variable | Purpose |
-| --- | --- |
-| `DATABASE_URL` | pgx connection string. Use TLS and a dedicated schema/role outside local tests. Startup applies `schema.sql` (`CREATE IF NOT EXISTS`). |
-| `GITHUB_APP_ID` | Numeric App ID for signing short-lived RS256 JWTs. |
-| `GITHUB_PRIVATE_KEY_FILE` | Absolute path to a read-only RSA PEM (PKCS#1 or PKCS#8). Make readable by the service UID, 10001 in Compose. |
-| `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables dashboard and inventory. |
-| `WEBHOOK_SECRET` | Random shared secret, at least 16 bytes; use 32+ random bytes. |
-| `POSTGRES_PASSWORD`, `DOOV_CONFIG` | Compose local URL-safe password and optional host policy path. |
-| `DOOV_TEST_DATABASE_URL` | Opt-in integration tests only. |
+Prepare the isolated agent runner **before** enabling writes. Follow the [model setup](docs/operations.md#model-boundary): build and preload the pinned agent image, set up a dedicated restricted model key and default-deny model network, configure all three `sandbox` fields, and test inference on synthetic code. Personal ChatGPT/OpenCode subscriptions are not automatically used by the server.
 
-After supplying those values for a **test** installation, run `go run . -config local.yaml` or `DOOV_CONFIG=./local.yaml docker compose --profile app up --build`. Compose binds loopback and deliberately has no Docker control socket, agent image or model proxy. It supports advisory webhook/database testing. Keep secrets outside the build context; never commit private keys, populated environment files or database dumps.
+Test a disposable draft PR, mark it ready, and check the review and dashboard. Enable `live: true` to publish checks/labels; create labels `doov:ok`, `doov:must-fix`, `doov:human-needed`, `doov:hotfix`. Enable `repair: true` only after reviewing repair permissions. Enable `merge: true` last, once branch restrictions and candidate CI have been verified. Restart to apply configuration changes.
 
-Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard scans inventory for display only.
+## Daily use
 
-## GitHub setup and trust
+Open PRs as drafts, then mark them ready. Doov reviews every new head. Maintainers can comment:
 
-* Install on selected repositories. Grant metadata, pull requests, issues, actions and contents read; checks write for live review, issues write for verdict labels, contents write for live repair/queue. GitHub may require Workflows write to push merges containing workflow changes; leave these blocked unless explicitly authorized. No deployments, environment secrets or administration access needed. The service exchanges its JWT for an installation token scoped to the configured repository. HTTP redirects are refused.
-* Reserve `doov/**` for this App. Protect the target against deletion, force push and **all other writers**, including manual merges, admins and automation. Require `doov/review` from this App on PR heads and trusted CI. A tested merge commit has a different SHA from the review check. Configure narrowly scoped target update authority for Doov compatible with your ruleset (including merge commits); never grant general bypass to users. Doov does not install rules or modify protections.
-* `live: true` enables review publication. `repair: true` additionally permits ordinary fast-forward pushes only to same-repo PR branches under `repair_prefix` (required, ending `/`, excluding the target). Reserve this prefix for unprivileged development branches. Forks require manual fixes. `merge: true` additionally opts every approved PR into the queue. Keep all three off while evaluating.
-* Gate entries are exact check-run `name` and numeric producer **App ID**. Configure checks on the actual head SHA, and a trusted CI job triggered by `push` to `doov/candidate-*` that checks out `github.sha`. A PR synthetic merge ref or status context alone won't satisfy either gate. Missing/pending checks wait, only `completed/success` passes; duplicate matches, skipped gates and truncated lists (>100 checks) fail closed. Use unique names and immutable trusted workflows or a dedicated checks App. An Actions App ID by itself cannot distinguish two workflows with the same job name.
-* Run untrusted code on isolated disposable CI workers with no secrets, privileged caches, persistent checkout credentials, deployments, private network or write tokens. This includes **all** workflows triggered by repair and candidate pushes. Require full CI on every target push, especially after an override; alert on failures, stop admission, investigate and submit a reviewed revert if needed. Doov never deploys or rolls back.
+- `/doov approve SHA` – authorize a human-needed review.
+- `/doov retry SHA` – request a fresh review.
+- `/doov hotfix SHA` – priority, single-PR candidate.
+- `/doov break-glass SHA candidate incident reason` – skip one explicitly allowed gate group on an approved head (disabled by default).
 
-## Model boundary
+Use the exact full head SHA. See [commands and safety rules](docs/operations.md#review-and-commands).
 
-Inference is off until all three sandbox fields are set. This implementation uses the OpenAI provider directly with **operator-enforced egress filtering**. The example Compose service cannot launch agents. Use a dedicated non-root service account with Git, Docker CLI and a local Linux/amd64 daemon on an isolated worker. Docker control is highly privileged. The daemon must see scratch directories and the key file at the same absolute paths and preserve numeric UID/GID for the binds.
+## Known limitations / roadmap
 
-1. Build from this trusted source, outside any PR checkout: `docker build --platform linux/amd64 -f Dockerfile.agent -t doov-agent:2.6.4 .`. Build infrastructure needs Debian, Node base images, apt and npm access. The build pins `@opencode/cli-linux-x64@2.6.4` and verifies the binary SHA-256. Distribute through your trusted image pipeline and preload the exact **repository manifest digest** on the daemon (`docker image inspect --format '{{json .RepoDigests}}' doov-agent:2.6.4`; a local tag alone may have no RepoDigest). Doov uses `--pull=never`.
-2. Provision a dedicated OpenAI project service key from a secret manager. Restrict it to creation of model responses (`POST /v1/responses`), the selected models and a small quota; disable other endpoints, tools, storage and administrative access as permitted by the provider. Verify access to both configured variants with that key. Do not reuse personal OAuth state or a general key. Deliver just the raw key, with optional final newline, as a regular file `/etc/doov/model/openai.key`, mode `0400`, owned by the worker UID, under root-controlled directories. Rotate by replacing the file between jobs. The entrypoint reads a read-only bind and exports `OPENAI_API_KEY` inside the disposable container. Treat that key as accessible to the runtime. Never bake secrets into images, pass credentials in argv, mount host homes, or share GitHub, database, Docker or SSH credentials.
-3. Provision a dedicated Docker network such as `doov-model-prod` with an **external, default-deny egress policy**. Allow only provider HTTPS (`api.openai.com:443`, verified destination and TLS hostname) and narrowly filtered DNS for that name. Enforce this on the worker/egress firewall including IPv6, Docker DNS forwarding, host input, forwarding and peer isolation. Deny metadata, LAN, host services, other containers, arbitrary DNS, direct IP and alternate proxy routes. Test both allowed and forbidden traffic from an identically confined probe before enabling inference. A named Docker bridge alone permits general traffic; Doov checks the name prefix only and cannot verify these rules. If provider permissions cannot restrict credentials sufficiently, require a model-only filtering proxy with equivalent enforcement before use. No proxy, network ACLs, provider entitlement or credentials are bundled.
-4. Set the trusted policy (replace the placeholder with the actual preloaded digest). Keep `live: false` during synthetic testing:
-
-```yaml
-sandbox:
-  image: registry.example/doov-agent@sha256:<64 lowercase hex>
-  network: doov-model-prod
-  key_file: /etc/doov/model/openai.key
-```
-
-`agent.sh` puts stdin into private `task.txt` in a fresh tmpfs directory, sets that directory as HOME and cwd, disables project config and Claude discovery, and calls:
-
-```sh
-opencode --standalone run --model 'openai/gpt-6.3-astra#low' --archived --format json --file task.txt 'Read task.txt and return only the requested JSON.'
-```
-
-The separate `/src` and `/base` mounts contain read-only regular files with symlinks, Git metadata, agent instructions, project OpenCode config/plugins and common MCP files removed at every level. No repository directory is an ancestor of cwd. The CLI permission rules restrict tools to reading; the agent proposes a patch and tests, and the service applies only validated patches in another checkout. Treat all file contents, diffs, history and responses as untrusted. `docker run` drops capabilities, sets no-new-privileges, limits CPU/RAM/PIDs and uses a read-only root. Add host quotas and hardened isolation for hostile projects. Missing prerequisites, root execution, CLI errors, missing final `step_finish` or invalid review JSON cannot approve a PR.
-
-`review_model` defaults to `openai/gpt-6.3-astra#low`, `coding_model` to `openai/gpt-6.3-astra#medium`. Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). `workers` (1–32) limits concurrent repositories. Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
-
-## Review and commands
-
-Pre-create `doov:ok`, `doov:must-fix`, `doov:human-needed` and optionally `doov:hotfix`. A separate retryable job removes other verdict labels and adds the current one, clearing verdicts for inactive or pending review. Labels can lag or fail independently; only the recorded `doov/review` check and service state govern approval. A failed singleton changes the check to failure. Signed command and draft/close bodies are deduplicated even if the delivery header changes. A draft/close event revokes approval even if GitHub already reports the PR ready again.
-
-`opened`, `reopened`, `synchronize`, `ready_for_review`, `converted_to_draft`, `closed`, edits and relevant pushes reconcile against GitHub. Drafts, closed PRs and other targets become inactive. A head or base change invalidates the candidate and review and clears overrides. A new ready snapshot gets a pending `doov/review` check; completion reports findings in the check summary. The service compares open/draft state, head, source branch/repo, target and base before publishing. The protected-path rule in `git.go` examines both sides of renames, including auth, secrets, migrations, CI, policy and config. It escalates before inference.
-
-The strict review contract is in `review.go`: `Verdict` (`OK`, `MUST_FIX`, `HUMAN_NEEDED`), `Findings` (stable `ID`, `blocker` or `warning` severity, `Path`, `Line`, `Reason`, `EvidenceText`) and `Resolved` (ID and current location/reason). Every prior active blocker must remain or be explicitly resolved for automatic success. Warnings alone pass. Repair must answer each blocker with a fix or challenge, code evidence and, for fixes, test evidence and a patch. The service creates the commit, tracks attempts by ID and sends challenges to an independent read-only verifier. A pushed fix triggers fresh review. Three repair rounds per automated chain, then escalation. Test claims and semantic rebuttals require independent scrutiny; actual merge CI is a separate gate.
-
-Only human users with GitHub `maintain` or `admin` authority can send these as **new PR comments**. Replace `SHA` with the full current lowercase 40-digit head. Commands, actor, reason and exact snapshot are recorded in `runs`.
-
-| Command | Effect |
-| --- | --- |
-| `/doov approve SHA` | Explicit human acceptance of `HUMAN_NEEDED`, including protected changes and unresolved findings. |
-| `/doov retry SHA` | Start a fresh review after investigation or operational failure. Resets the repair budget. |
-| `/doov hotfix SHA` | Promote this head to solo priority; applying `doov:hotfix` has the same effect. |
-| `/doov break-glass SHA candidate incident reason` | On an already approved head, expedite and skip **one** gate group (`candidate` or `prerequisites`) explicitly in `allow_skip`, empty by default. |
-
-Break-glass cannot skip review, conflict-free composition, snapshot checks or atomic target advancement. Skipping `candidate` deliberately permits an untested candidate; keep disabled unless there is a documented emergency procedure and mandatory post-merge CI. Never give agents collaborator accounts.
-
-## Queue and operations
-
-PostgreSQL jobs use `FOR UPDATE SKIP LOCKED`, a lease, a locked execution row and a partial unique index for **one running job per repository**. This conservative choice serializes all its PRs and its target.
-
-**Known concurrency limitation:** Doov currently runs only one job at a time per repository, including reviews and repairs. Different repositories can run concurrently up to `workers` (default 3). A future improvement is a shared bare Git mirror per repository with isolated worktrees pinned to each PR's exact head/base, parallel read-only reviews and independent PR repairs, PostgreSQL leases/locks allowing only one writer per PR branch, and serialized merging per target branch. Stale results must be discarded when a PR's head or base changes; candidate invalidation and final merge checks must remain coordinated. This is not implemented yet.
-
- Expired unlocked claims are recovered, technical errors have three attempts, exhausted jobs become `dead`. Monitor dead jobs, pending checks, stale branch cleanup and `investigate` states:
-
-```sql
-select id,repo,num,kind,tries,error from jobs where state='dead';
-select repo,num,status,cycles,snapshot from prs order by hot desc,ticket;
-select id,repo,base,sha,members,state from candidates order by id desc;
-select repo,num,head,base,role,result from runs order by id desc limit 20;
-```
-
-FIFO among eligible PRs, hotfixes first and alone. `batch` defaults to 1, maximum 4; take ready members without waiting to fill. The queue checks the exact successful review and prerequisites, then locally composes ordered merge commits on the current target. A conflict sends the isolated PR to conflict repair when enabled. Combined conflicts or failed batch checks force individual rebuilds and retests in order. A failing singleton is held for investigation with a link to candidate checks. Completion events wake polling (45-second fallback, two-hour candidate timeout). Temporary branches are deleted by guarded cleanup jobs.
-
-Before advancing, Doov refetches the candidate, verifies membership ancestry, review, gates and current snapshots. An ordinary non-force Git push checks ancestry and a trusted `pre-push` hook checks the advertised remote tip against the expected base (or PR head). Git receive-pack compares that same old object ID atomically when updating the ref. No subset of a batch is advanced separately without rebuilding it.
-
-**Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access. The supplied schema bootstraps a new database; future schema changes need migrations.
-
-The entrypoint test substitutes a local CLI fixture and verifies arguments, stdin handling and NDJSON. The Docker build, restricted network, real provider/key access, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
-
-
-
-## Dashboard (optional)
-
-Set `DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)"` in the service environment (or your secret manager), then open `/dashboard` on the same Doov server. No user accounts, extra process or new database are needed. An unset key disables all dashboard endpoints; keys shorter than 32 bytes are rejected. Use HTTPS (WSS for the WebSocket); only direct loopback HTTP is allowed for local cookie development. Configure your reverse proxy to support WebSocket upgrades and preserve the public Host header. Never log request bodies or cookies.
-
-Login exchanges the key for a signed, HttpOnly, SameSite=Strict session cookie valid for 12 hours; the raw key is never sent to JavaScript or stored in PostgreSQL. Rotating the key and restarting invalidates sessions. Login attempts are capped at ten per minute per connection IP (behind a proxy this may be shared). The dashboard has no merge or repair controls. Anyone holding the key can read configured repository metadata and run results, including code evidence; restrict access accordingly.
-
-A separate read-only GitHub token initially reads all open and unmerged closed PRs, plus merges from the last seven days; then refreshes open and recently updated closed PRs roughly every 30 seconds per inventory cycle, with stale/error indicators. It does not admit work into the engine. It displays every open PR including drafts, PRs targeting other branches, and PRs not yet reviewed. The review state is tied to the current head/base. Recently merged PRs show **at most 10 and only those merged within seven days** (globally or within the selected repository). Non-merged PRs, runs and jobs have independent 25-entry pages. Authenticated WebSockets push changed database snapshots every two seconds, preserve filters/pages, and reconnect automatically; live review state depends on the worker transaction having committed. Long-running or failed jobs are visible separately. The GitHub inventory may lag until its next refresh. No historical merge beyond seven days is displayed.
+- One active job per repository today. Different repositories run concurrently. Planned: parallel reviews/repairs in isolated worktrees with per-PR locks, while merging stays serialized per target.
+- **Planned `REVIEW.md`:** allow each repository to define its review guidance (coding conventions, tests, architectural rules, project-specific risks). It should be read from the trusted target/base commit, never changed by a PR to influence its own review, and must not bypass Doov's mandatory safety rules. Not implemented yet.
+- GitHub, Docker and live deployment must be validated on a disposable installation. [Operations reference](docs/operations.md) explains remaining operational limits and security requirements.
