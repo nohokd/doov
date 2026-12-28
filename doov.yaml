@@ -1,0 +1,22 @@
+workers: 3
+timeout_seconds: 600 # whole job, including sandbox and Git
+review_model: openai/gpt-6.3-astra#low
+coding_model: openai/gpt-6.3-astra#medium
+sandbox:
+  image: "" # immutable image@sha256:...; empty disables inference (fails closed)
+  network: "" # dedicated doov-model-* with operator-enforced egress ACL
+  key_file: "" # /etc/doov/model/openai.key (model-only, private, read-only bind)
+repos:
+  example/project:
+    installation: 12345
+    target: main
+    live: false
+    repair: false
+    repair_prefix: feature/ # same-repo branches only
+    merge: false
+    batch: 1
+    prerequisites:
+      - {name: unit, app: 15368}
+    candidate:
+      - {name: integration, app: 15368}
+    allow_skip: [] # permitted values: prerequisites, candidate

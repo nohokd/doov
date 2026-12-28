@@ -1,0 +1,174 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Only a disposable copy crosses the sandbox boundary. No Git metadata,
+// symlinks, host environment or writable path back into the checkout.
+func copyTree(from, to string) error {
+	return filepath.WalkDir(from, func(path string, d fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		switch strings.ToLower(d.Name()) {
+		case ".git", ".opencode", "opencode.json", "opencode.jsonc", "agents.md", "claude.md", ".claude", ".agents", ".mcp.json", "mcp.json", ".husky":
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, e := filepath.Rel(from, path)
+		if e != nil {
+			return e
+		}
+		dest := filepath.Join(to, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dest, 0755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		in, e := os.Open(path)
+		if e != nil {
+			return e
+		}
+		defer in.Close()
+		out, e := os.OpenFile(dest, os.O_WRONLY|os.O_EXCL|os.O_CREATE, 0644)
+		if e != nil {
+			return e
+		}
+		_, e = io.Copy(out, in)
+		if err := out.Close(); e == nil {
+			e = err
+		}
+		return e
+	})
+}
+func userID() string { return strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid()) }
+
+type bounded struct{ buf bytes.Buffer }
+
+func (b *bounded) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > 4<<20 {
+		return 0, errors.New("agent output limit")
+	}
+	return b.buf.Write(p)
+}
+
+type Usage struct {
+	Cost   float64
+	Tokens json.RawMessage
+}
+
+func events(data []byte) (string, []Usage, error) {
+	var text strings.Builder
+	var usage []Usage
+	complete := false
+	scan := bufio.NewScanner(bytes.NewReader(data))
+	scan.Buffer(nil, 4<<20)
+	for scan.Scan() {
+		var ev struct {
+			Type string
+			Part struct {
+				Text, Reason string
+				Usage
+			}
+		}
+		if e := json.Unmarshal(scan.Bytes(), &ev); e != nil {
+			return "", nil, e
+		}
+		switch ev.Type {
+		case "error", "session.error", "":
+			return "", nil, errors.New("agent error")
+		case "step_start":
+			complete = false
+		case "text":
+			complete = false
+			text.WriteString(ev.Part.Text)
+		case "step_finish":
+			complete = ev.Part.Reason == "" || ev.Part.Reason == "stop"
+			usage = append(usage, ev.Part.Usage)
+		}
+	}
+	if !complete || text.Len() == 0 || scan.Err() != nil {
+		return "", nil, invalid
+	}
+	return text.String(), usage, nil
+}
+func (s Sandbox) args(name, dir, base, model string) []string {
+	return []string{"--config", "/nonexistent", "run", "--name", name, "--pull=never", "--rm", "-i", "--network=" + s.Network,
+		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=2", "--memory=2g",
+		"--user", userID(), "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777", "--workdir=/tmp",
+		"--mount", "type=bind,src=" + dir + ",dst=/src,readonly",
+		"--mount", "type=bind,src=" + base + ",dst=/base,readonly",
+		"--mount", "type=bind,src=" + s.KeyFile + ",dst=/run/doov-model.key,readonly", s.Image, model}
+}
+func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, error) {
+	s := t.s.Sandbox
+	info, e := os.Lstat(s.KeyFile)
+	if !s.configured() || e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() == 0 || os.Getuid() == 0 {
+		return "", nil, errors.New("sandbox unavailable")
+	}
+	dir, e := os.MkdirTemp("", "doov-src-")
+	if e != nil {
+		return "", nil, e
+	}
+	defer os.RemoveAll(dir)
+	if e = copyTree(w.dir, dir); e != nil {
+		return "", nil, e
+	}
+	base, e := os.MkdirTemp("", "doov-base-")
+	if e != nil {
+		return "", nil, e
+	}
+	defer os.RemoveAll(base)
+	raw := filepath.Join(base, "checkout")
+	if _, e = w.git("worktree", "add", "-q", "--detach", raw, t.Snapshot.Base); e != nil {
+		return "", nil, e
+	}
+	base = filepath.Join(base, "clean")
+	if e = copyTree(raw, base); e != nil {
+		return "", nil, e
+	}
+	model := t.s.Review
+	if writer {
+		model = t.s.Coding
+	}
+	var id [12]byte
+	if _, e = rand.Read(id[:]); e != nil {
+		return "", nil, e
+	}
+	name := "doov-" + hex.EncodeToString(id[:])
+	args := s.args(name, dir, base, model)
+	ctx, cancel := context.WithTimeout(t.Context, time.Duration(t.s.Timeout*8/10)*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin"}
+	cmd.Stdin = strings.NewReader(prompt)
+	var out bounded
+	cmd.Stdout = &out
+	if e = cmd.Run(); e != nil {
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		rm := exec.CommandContext(cleanup, "docker", "rm", "-f", name)
+		rm.Env = cmd.Env
+		_ = rm.Run()
+		return "", nil, errors.New("sandbox failed")
+	}
+	return events(out.buf.Bytes())
+}

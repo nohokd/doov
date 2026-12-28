@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: doov
+      POSTGRES_DB: doov
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a random URL-safe local password}
+    volumes:
+      - pg:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U doov"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+  doov:
+    build: .
+    profiles: [app]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://doov:${POSTGRES_PASSWORD}@postgres/doov?sslmode=disable
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_PRIVATE_KEY_FILE: /run/secrets/app.pem
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    volumes:
+      - ${GITHUB_PRIVATE_KEY_FILE:-./app.pem}:/run/secrets/app.pem:ro
+      - ${DOOV_CONFIG:-./doov.yaml}:/app/doov.yaml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+volumes:
+  pg: {}
