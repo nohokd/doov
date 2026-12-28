@@ -3,6 +3,7 @@ module doov
 go 1.27.5
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.14.1
 	go.yaml.in/yaml/v3 v3.0.6
 )
