@@ -1,0 +1,32 @@
+create table if not exists repos(name text primary key);
+create table if not exists deliveries(id text primary key, received timestamptz default now());
+create table if not exists prs(
+ repo text references repos, num int, snapshot jsonb not null, status text not null,
+ cycles int not null default 0, ticket bigserial, hot boolean default false,
+ solo boolean default false, skip_gate text default '', check_id bigint default 0, expected text default '',
+ primary key(repo,num)
+);
+create table if not exists jobs(
+ id bigserial primary key,repo text references repos,num int not null,kind text not null,
+ payload jsonb not null, key text not null, state text default 'waiting',
+ due timestamptz default now(),lease timestamptz,tries int default 0, error text
+);
+alter table prs add column if not exists generation bigint not null default 0;
+create unique index if not exists work_key on jobs(repo,key) where state in ('waiting','running');
+create unique index if not exists one_worker on jobs(repo) where state='running';
+create index if not exists pending on jobs(due,id) where state='waiting';
+create table if not exists runs(
+ id bigserial primary key,repo text,num int,head text,base text,role text,result jsonb,created timestamptz default now()
+);
+create table if not exists findings(
+ repo text,num int,id text, evidence jsonb, attempts int default 0, active boolean default true,
+ primary key(repo,num,id)
+);
+create table if not exists responses(
+ run bigint references runs,id text, evidence jsonb,commit_sha text, primary key(run,id)
+);
+create table if not exists candidates(
+ id bigserial primary key,repo text,target text,base text,sha text,branch text,members jsonb,
+ state text default 'building',created timestamptz default now()
+);
+create unique index if not exists one_candidate on candidates(repo,target) where state in ('building','testing');

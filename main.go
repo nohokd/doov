@@ -1,0 +1,166 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rsa"
+	_ "embed"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"go.yaml.in/yaml/v3"
+)
+
+type Gate struct {
+	Name string
+	App  int64
+}
+type Policy struct {
+	Installation             int64
+	Target                   string
+	Live, Repair, Merge      bool
+	RepairPrefix             string `yaml:"repair_prefix"`
+	Batch                    int
+	Prerequisites, Candidate []Gate
+	AllowSkip                []string `yaml:"allow_skip"`
+}
+type Config struct {
+	Workers int
+	Timeout int    `yaml:"timeout_seconds"`
+	Review  string `yaml:"review_model"`
+	Coding  string `yaml:"coding_model"`
+	Sandbox Sandbox
+	Repos   map[string]Policy
+}
+type Sandbox struct {
+	Image, Network string
+	KeyFile        string `yaml:"key_file"`
+}
+
+func (s Sandbox) configured() bool {
+	return digest.MatchString(s.Image) &&
+		regexp.MustCompile(`^doov-model-[a-z0-9][a-z0-9_-]*$`).MatchString(s.Network) &&
+		regexp.MustCompile(`^/etc/doov/model/[a-zA-Z0-9_-]+\.key$`).MatchString(s.KeyFile)
+}
+
+var repoName = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
+var refName = regexp.MustCompile(`^[a-zA-Z0-9_][\w./-]*$`)
+var digest = regexp.MustCompile(`^[a-z0-9][\w./:-]*@sha256:[a-f0-9]{64}$`)
+
+func validRef(r string) bool {
+	return refName.MatchString(r) && !strings.Contains(r, "..") && !strings.Contains(r, "//") && !strings.Contains(r, "/.") && !strings.HasSuffix(r, ".") && !strings.HasSuffix(r, "/") && !strings.HasSuffix(r, ".lock") && !strings.HasPrefix(r, "doov/")
+}
+func config(data []byte) (Config, error) {
+	c := Config{Workers: 2, Timeout: 600, Review: "openai/gpt-6.3-astra#low", Coding: "openai/gpt-6.3-astra#medium"}
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(&c); err != nil {
+		return c, err
+	}
+	bad := errors.New("invalid config: check workers, timeout, models, sandbox and repo policies")
+	if d.Decode(new(any)) != io.EOF || c.Workers < 1 || c.Workers > 32 || c.Timeout < 30 || c.Timeout > 1800 || len(c.Repos) == 0 {
+		return c, bad
+	}
+	for _, m := range []string{c.Review, c.Coding} {
+		if !regexp.MustCompile(`^openai/[\w.-]+#[\w.-]+$`).MatchString(m) {
+			return c, bad
+		}
+	}
+	s := c.Sandbox
+	if s != (Sandbox{}) && !s.configured() {
+		return c, bad
+	}
+	for name, p := range c.Repos {
+		if p.Repair && (!strings.HasSuffix(p.RepairPrefix, "/") || !validRef(p.RepairPrefix+"branch") || strings.HasPrefix(p.Target, p.RepairPrefix)) {
+			return c, bad
+		}
+		if p.Batch == 0 {
+			p.Batch = 1
+			c.Repos[name] = p
+		}
+		if !repoName.MatchString(name) || strings.Contains(name, "..") || !validRef(p.Target) || p.Installation <= 0 || p.Batch < 1 || p.Batch > 4 || p.Live && s.Image == "" || p.Merge && len(p.Candidate) == 0 {
+			return c, bad
+		}
+		for _, g := range append(p.Prerequisites, p.Candidate...) {
+			if g.Name == "" || g.App <= 0 || g.Name == "doov/review" {
+				return c, bad
+			}
+		}
+		for _, skip := range p.AllowSkip {
+			if skip != "candidate" && skip != "prerequisites" {
+				return c, bad
+			}
+		}
+	}
+	return c, nil
+}
+
+type Service struct {
+	Config
+	db     *pgxpool.Pool
+	secret []byte
+	key    *rsa.PrivateKey
+	app    string
+}
+
+//go:embed schema.sql
+var schema string
+
+func main() {
+	file := flag.String("config", "doov.yaml", "trusted policy")
+	validate := flag.Bool("validate", false, "validate configuration and exit")
+	flag.Parse()
+	b, e := os.ReadFile(*file)
+	if e != nil {
+		log.Fatal(e)
+	}
+	c, e := config(b)
+	if e != nil {
+		log.Fatal(e)
+	}
+	if *validate {
+		fmt.Println("valid")
+		return
+	}
+	s := Service{Config: c, app: os.Getenv("GITHUB_APP_ID"), secret: []byte(os.Getenv("WEBHOOK_SECRET"))}
+	if len(s.secret) < 16 || !regexp.MustCompile(`^[1-9]\d*$`).MatchString(s.app) || os.Getenv("DATABASE_URL") == "" {
+		log.Fatal("missing or invalid environment")
+	}
+	key, e := os.ReadFile(os.Getenv("GITHUB_PRIVATE_KEY_FILE"))
+	if e != nil {
+		log.Fatal(e)
+	}
+	s.key, e = parseKey(key)
+	if e != nil {
+		log.Fatal(e)
+	}
+	ctx := context.Background()
+	s.db, e = pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	if e != nil {
+		log.Fatal(e)
+	}
+	if _, e = s.db.Exec(ctx, schema); e != nil {
+		log.Fatal(e)
+	}
+	for range c.Workers {
+		go s.worker(ctx)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /webhook", s.webhook)
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if s.db.Ping(r.Context()) != nil {
+			w.WriteHeader(503)
+		}
+	})
+	server := http.Server{Addr: ":8080", Handler: mux, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute}
+	log.Fatal(server.ListenAndServe())
+}
