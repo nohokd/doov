@@ -30,14 +30,15 @@ Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-s
 | `DATABASE_URL` | pgx connection string. Use TLS and a dedicated schema/role outside local tests. Startup applies `schema.sql` (`CREATE IF NOT EXISTS`). |
 | `GITHUB_APP_ID` | Numeric App ID for signing short-lived RS256 JWTs. |
 | `GITHUB_PRIVATE_KEY_FILE` | Absolute path to a read-only RSA PEM (PKCS#1 or PKCS#8). Make readable by the service UID, 10001 in Compose. |
-| `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables dashboard and inventory. |
+| `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables the dashboard. |
+| `MCP_ACCESS_KEY` | Optional separate MCP bearer key; at least 32 bytes, no whitespace. Empty disables MCP. |
 | `WEBHOOK_SECRET` | Random shared secret, at least 16 bytes; use 32+ random bytes. |
 | `POSTGRES_PASSWORD`, `DOOV_CONFIG` | Compose local URL-safe password and optional host policy path. |
 | `DOOV_TEST_DATABASE_URL` | Opt-in integration tests only. |
 
 After supplying those values for a **test** installation, run `go run . -config local.yaml` or `DOOV_CONFIG=./local.yaml docker compose --profile app up --build`. Compose binds loopback and deliberately has no Docker control socket, agent image or model proxy. It supports advisory webhook/database testing. Keep secrets outside the build context; never commit private keys, populated environment files or database dumps.
 
-Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard scans inventory for display only.
+Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard or MCP enables a shared inventory scan for display only.
 
 ## GitHub setup and trust
 
@@ -119,7 +120,7 @@ The entrypoint test substitutes a local CLI fixture and verifies arguments, stdi
 
 ## Dashboard (optional)
 
-Set `DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)"` in the service environment (or your secret manager), then open `/dashboard` on the same Doov server. No user accounts, extra process or new database are needed. An unset key disables all dashboard endpoints; keys shorter than 32 bytes are rejected. Use HTTPS (WSS for the WebSocket); only direct loopback HTTP is allowed for local cookie development. Configure your reverse proxy to support WebSocket upgrades and preserve the public Host header. Never log request bodies or cookies.
+Set `DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)"` in the service environment (or your secret manager), then open `/dashboard` on the same Doov server. No user accounts, extra process or new database are needed. An unset key disables all dashboard endpoints; keys shorter than 32 bytes are rejected. The inventory scanner is shared if MCP is enabled. Use HTTPS (WSS for the WebSocket); only direct loopback HTTP is allowed for local cookie development. Configure your reverse proxy to support WebSocket upgrades and preserve the public Host header. Never log request bodies or cookies.
 
 Login exchanges the key for a signed, HttpOnly, SameSite=Strict session cookie valid for 12 hours; the raw key is never sent to JavaScript or stored in PostgreSQL. Rotating the key and restarting invalidates sessions. Login attempts are capped at ten per minute per connection IP (behind a proxy this may be shared). The dashboard has no merge or repair controls. Anyone holding the key can read configured repository metadata and run results, including code evidence; restrict access accordingly.
 
@@ -129,3 +130,19 @@ A separate read-only GitHub token initially reads all open and unmerged closed P
 ## Planned repository review guidance
 
 `REVIEW.md` is **not implemented**. The intended root-level file lets maintainers describe project-specific design conventions, required tests, known hazards and review criteria. Load only the version from the trusted target/base SHA, not the PR head; treat changes to it as protected policy changes requiring explicit human review. Its guidance cannot override mandatory evidence, security rules, CI gates, permissions, repair limits or merge checks. No repository file should be able to enable tools or model access.
+
+
+
+## MCP (optional)
+
+Set a separate random `MCP_ACCESS_KEY` (for example `openssl rand -hex 32`) in the service environment. The same Doov process serves stateless Streamable HTTP at `/mcp`. Use HTTPS, with the reverse proxy preserving the public Host header. Every request, including discovery, must carry `Authorization: Bearer <MCP_ACCESS_KEY>`. This is a static key, not OAuth; clients must support custom authorization headers. Do not put keys in URLs, commit them, or log headers. Restart after rotating the key. Unset it to disable the endpoint.
+
+| Tool | Use |
+| --- | --- |
+| `get_overview` | Repository target and policy flags, inventory freshness, counts by PR/job state and active candidates. |
+| `list_pull_requests` | Current PR status and revision, filtered by repository or status; 25 entries per page. |
+| `get_pull_request` | One PR's current inventory, last recorded Doov snapshot, findings, active candidate and recent jobs. |
+| `get_merge_queue` | Active candidate batches and PRs with recorded OK reviews in queue order, paginated. |
+| `list_activity` | Runs or jobs by repo/PR/kind/state, 25 entries with a cursor for older records. |
+
+Inventory refresh runs when either dashboard or MCP is enabled, even with only one access key set. PR status comes from the stored GitHub inventory plus exact-head/base Doov results; recent merged inventory covers seven days. The queue is observational only (recorded OK does not guarantee all merge gates are satisfied). Check inventory freshness and use the exact SHA for investigation. Details for older PRs may be last-recorded only. All tool queries run in read-only transactions, scoped to configured repositories, with bounded pages and timeouts. No tools modify the database, push, approve, retry or merge; no arbitrary SQL. Anyone with the key can read repository metadata, review evidence and logs. Treat those strings as untrusted content and potentially sensitive; job payloads and service configuration are excluded. A client can use the key regardless of dashboard access. Use distinct keys.
