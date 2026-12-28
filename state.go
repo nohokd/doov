@@ -1,0 +1,210 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"github.com/jackc/pgx/v5"
+	"slices"
+	"strings"
+)
+
+type PR struct {
+	Snapshot
+	Status     string
+	Cycles     int
+	Check      int64
+	Expected   string
+	Hot, Solo  bool
+	Skip       string
+	Generation int64
+}
+
+const columns = `snapshot,status,cycles,check_id,expected,hot,solo,skip_gate,generation`
+
+func (a *PR) scan(row pgx.Row) error {
+	return row.Scan(&a.Snapshot, &a.Status, &a.Cycles, &a.Check, &a.Expected, &a.Hot, &a.Solo, &a.Skip, &a.Generation)
+}
+func (t *task) load(n int) (PR, error) {
+	var a PR
+	e := a.scan(t.row("select "+columns+" from prs where repo=$1 and num=$2", t.Repo, n))
+	if errors.Is(e, pgx.ErrNoRows) {
+		e = nil
+	}
+	return a, e
+}
+
+var stale = errors.New("PR or target changed")
+
+func (t *task) fresh(s Snapshot) error {
+	now, e := t.gh.current(t.Context, s.Num, t.Policy)
+	if e != nil {
+		return e
+	}
+	if !s.Ready || s != now {
+		return stale
+	}
+	if t.Tx != nil && t.Kind != "invalidate" {
+		var pending bool
+		if e = t.row(`select exists(select from jobs where repo=$1 and num=$2 and kind='invalidate' and state!='done' and id>coalesce((select generation from prs where repo=$1 and num=$2),0))`, t.Repo, s.Num).Scan(&pending); e != nil {
+			return e
+		}
+		if pending {
+			return stale
+		}
+	}
+	return nil
+}
+func (t *task) invalidate(n int) error {
+	return t.exec(`with old as (update candidates set state='stale' where repo=$1 and state in ('building','testing') and ($2::int=0 or members @> jsonb_build_array(jsonb_build_object('Num',$2::int))) returning repo,id,sha)
+	insert into jobs(repo,num,kind,key,payload) select repo,0,'cleanup','cleanup:'||id,jsonb_build_object('Snapshot',jsonb_build_object('Head',sha)) from old on conflict do nothing`, t.Repo, n)
+}
+func (t *task) reset(old PR, s Snapshot) error {
+	if e := t.invalidate(s.Num); e != nil {
+		return e
+	}
+	status := "inactive"
+	cycles := 0
+	var id int64
+	if t.Live && old.Check > 0 && old.Status != "merged" && (!s.Ready || old.Head != s.Head) {
+		if _, e := t.gh.check(t.Context, old.Head, old.Check, "STALE", "PR closed, draft, retargeted or superseded"); e != nil && !errors.Is(e, notFound) {
+			return e
+		}
+	}
+	if s.Ready {
+		status = "review"
+		if old.Status == "investigate" && old.Head == s.Head {
+			status = "investigate"
+		}
+		if old.Expected == s.Head || old.Head == s.Head && old.Ready {
+			cycles = old.Cycles
+		}
+		if t.Live {
+			if e := t.fresh(s); e != nil {
+				return e
+			}
+			var e error
+			id, e = t.gh.check(t.Context, s.Head, 0, "", "")
+			if e != nil {
+				return e
+			}
+			if status == "investigate" {
+				if _, e = t.gh.check(t.Context, s.Head, id, status, "Investigation required; retry after resolution"); e != nil {
+					return e
+				}
+			}
+		}
+	}
+	if e := t.exec(`insert into prs(repo,num,snapshot,status,cycles,check_id,generation) values($1,$2,$3,$4,$5,$6,$8)
+ on conflict(repo,num) do update set snapshot=$3,status=$4,cycles=$5,check_id=$6,generation=greatest(prs.generation,$8),expected='',skip_gate='',hot=$7 and prs.hot,solo=$7 and prs.solo,
+ ticket=case when $7 then prs.ticket else excluded.ticket end`, t.Repo, s.Num, s, status, cycles, id, old.Ready && old.Head == s.Head && s.Ready, t.ID); e != nil {
+		return e
+	}
+	if t.Live {
+		if e := t.add("labels", s, nil); e != nil {
+			return e
+		}
+	}
+	if status == "review" {
+		return t.add("review", s, nil)
+	}
+	return nil
+}
+func (t *task) record(s Snapshot, role string, result any) (int64, error) {
+	var id int64
+	e := t.row(`insert into runs(repo,num,head,base,role,result) values($1,$2,$3,$4,$5,$6) returning id`, t.Repo, s.Num, s.Head, s.Base, role, result).Scan(&id)
+	return id, e
+}
+func (t *task) status(s Snapshot, status string) error {
+	return t.exec(`update prs set status=$3 where repo=$1 and num=$2`, t.Repo, s.Num, status)
+}
+func (t *task) publish(a PR, status, text string) error {
+	if e := t.fresh(a.Snapshot); e != nil {
+		return e
+	}
+	if e := t.status(a.Snapshot, status); e != nil {
+		return e
+	}
+	if t.Live {
+		id, e := t.gh.check(t.Context, a.Head, a.Check, status, text)
+		if e != nil {
+			return e
+		}
+		if id != a.Check {
+			if e = t.exec(`update prs set check_id=$3 where repo=$1 and num=$2`, t.Repo, a.Num, id); e != nil {
+				return e
+			}
+		}
+		if e = t.add("labels", a.Snapshot, nil); e != nil {
+			return e
+		}
+	}
+	if status == "OK" && t.Merge && t.Live {
+		return t.wake()
+	}
+	return nil
+}
+func (t *task) wake() error {
+	if e := enqueue(t.Context, t.Tx, t.Repo, 0, "queue", "poll", Payload{}); e != nil {
+		return e
+	}
+	return t.exec(`update jobs set due=now() where repo=$1 and kind='queue' and state='waiting'`, t.Repo)
+}
+func (t *task) human(a PR, why string) error {
+	if _, e := t.record(a.Snapshot, "escalation", object{"reason": why}); e != nil {
+		return e
+	}
+	return t.publish(a, "HUMAN_NEEDED", why)
+}
+func (t *task) command(a PR) error {
+	c := t.Command
+	if c.Head != a.Head || c.Actor == "" {
+		return nil
+	}
+	ok, e := t.gh.authorized(t.Context, c.Actor)
+	if e != nil || !ok {
+		return e
+	}
+	if e = t.fresh(a.Snapshot); e != nil {
+		return e
+	}
+	switch c.Action {
+	case "approve":
+		if a.Status != "HUMAN_NEEDED" {
+			return nil
+		}
+		if e = t.clear(a.Num); e != nil {
+			return e
+		}
+		if e = t.publish(a, "OK", "Approved by "+c.Actor+" at "+a.Head); e != nil {
+			return e
+		}
+	case "retry":
+		if a.Generation != t.ID || a.Status != "review" {
+			if e = t.reset(PR{}, a.Snapshot); e != nil {
+				return e
+			}
+		}
+	case "break-glass", "hotfix":
+		if c.Action == "break-glass" && (!slices.Contains(t.AllowSkip, c.Skip) || strings.TrimSpace(c.Reason) == "" || a.Status != "OK") {
+			return nil
+		}
+		if e = t.invalidate(0); e != nil {
+			return e
+		}
+		if e = t.exec(`update prs set hot=true,skip_gate=$3 where repo=$1 and num=$2`, t.Repo, a.Num, c.Skip); e != nil {
+			return e
+		}
+		if t.Live && t.Merge {
+			if e = t.wake(); e != nil {
+				return e
+			}
+		}
+	default:
+		return fmt.Errorf("unknown command")
+	}
+	_, e = t.record(a.Snapshot, "maintainer", c)
+	return e
+}
+func (t *task) clear(n int) error {
+	return t.exec(`update findings set active=false where repo=$1 and num=$2`, t.Repo, n)
+}

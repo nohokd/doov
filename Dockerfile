@@ -1,0 +1,17 @@
+FROM golang:1.27-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY *.go schema.sql ./
+RUN CGO_ENABLED=0 go build -trimpath -o /doov .
+
+FROM docker:cli AS cli
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=build /doov /usr/local/bin/doov
+WORKDIR /app
+COPY doov.yaml .
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["doov"]
