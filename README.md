@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/mascot.jpeg" alt="Doov, the knight crocodile" width="240" />
+  <img src="docs/mascot.png" alt="Doov, the knight crocodile" width="240" />
 </p>
 
 # Doov
