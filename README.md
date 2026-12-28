@@ -5,7 +5,7 @@ AI-powered GitHub PR reviews, repairs and merge queues. Self-hosted, multi-repos
 - `OK` → eligible for merge queue; `MUST_FIX` → AI repair/challenge; `HUMAN_NEEDED` → maintainer decision.
 - Drafts are ignored; new commits invalidate old reviews. Three automated repair rounds max.
 - FIFO queue, configurable batches (1–4 PRs), conflict repair, hotfix priority and optional limited emergency bypass.
-- Optional read-only live dashboard at `/dashboard`.
+- Optional read-only live dashboard at `/dashboard` and MCP API at `/mcp`.
 
 ## Setup
 
@@ -89,6 +89,7 @@ export GITHUB_APP_ID=12345 # replace with App ID
 export GITHUB_PRIVATE_KEY_FILE=/secure/path/app.pem
 export WEBHOOK_SECRET='<same secret configured in GitHub>'
 export DASHBOARD_ACCESS_KEY="$(openssl rand -hex 32)" # optional
+export MCP_ACCESS_KEY="$(openssl rand -hex 32)"       # optional
 go run . -validate -config local.yaml
 go run . -config local.yaml
 ```
@@ -100,6 +101,10 @@ For an external database use TLS. Store credentials in your deployment's secret 
 Prepare the isolated agent runner **before** enabling writes. Follow the [model setup](docs/operations.md#model-boundary): build and preload the pinned agent image, set up a dedicated restricted model key and default-deny model network, configure all three `sandbox` fields, and test inference on synthetic code. Personal ChatGPT/OpenCode subscriptions are not automatically used by the server.
 
 Test a disposable draft PR, mark it ready, and check the review and dashboard. Enable `live: true` to publish checks/labels; create labels `doov:ok`, `doov:must-fix`, `doov:human-needed`, `doov:hotfix`. Enable `repair: true` only after reviewing repair permissions. Enable `merge: true` last, once branch restrictions and candidate CI have been verified. Restart to apply configuration changes.
+
+## MCP (optional)
+
+Connect an MCP client supporting Streamable HTTP to `https://your-doov-host.example/mcp`. Configure the header `Authorization: Bearer <MCP_ACCESS_KEY>` using your client's secret configuration. Five read-only tools expose overview, PR list/detail, merge queue and activity; see the [MCP reference](docs/operations.md#mcp-optional). Leaving the key unset disables the endpoint.
 
 ## Daily use
 
@@ -117,3 +122,4 @@ Use the exact full head SHA. See [commands and safety rules](docs/operations.md#
 - One active job per repository today. Different repositories run concurrently. Planned: parallel reviews/repairs in isolated worktrees with per-PR locks, while merging stays serialized per target.
 - **Planned `REVIEW.md`:** allow each repository to define its review guidance (coding conventions, tests, architectural rules, project-specific risks). It should be read from the trusted target/base commit, never changed by a PR to influence its own review, and must not bypass Doov's mandatory safety rules. Not implemented yet.
 - GitHub, Docker and live deployment must be validated on a disposable installation. [Operations reference](docs/operations.md) explains remaining operational limits and security requirements.
+
