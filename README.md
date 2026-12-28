@@ -92,7 +92,11 @@ Break-glass cannot skip review, conflict-free composition, snapshot checks or at
 
 ## Queue and operations
 
-PostgreSQL jobs use `FOR UPDATE SKIP LOCKED`, a lease, a locked execution row and a partial unique index for **one running job per repository**. This conservative choice serializes all its PRs and its target. Expired unlocked claims are recovered, technical errors have three attempts, exhausted jobs become `dead`. Monitor dead jobs, pending checks, stale branch cleanup and `investigate` states:
+PostgreSQL jobs use `FOR UPDATE SKIP LOCKED`, a lease, a locked execution row and a partial unique index for **one running job per repository**. This conservative choice serializes all its PRs and its target.
+
+**Known concurrency limitation:** Doov currently runs only one job at a time per repository, including reviews and repairs. Different repositories can run concurrently up to `workers` (default 3). A future improvement is a shared bare Git mirror per repository with isolated worktrees pinned to each PR's exact head/base, parallel read-only reviews and independent PR repairs, PostgreSQL leases/locks allowing only one writer per PR branch, and serialized merging per target branch. Stale results must be discarded when a PR's head or base changes; candidate invalidation and final merge checks must remain coordinated. This is not implemented yet.
+
+ Expired unlocked claims are recovered, technical errors have three attempts, exhausted jobs become `dead`. Monitor dead jobs, pending checks, stale branch cleanup and `investigate` states:
 
 ```sql
 select id,repo,num,kind,tries,error from jobs where state='dead';
