@@ -128,6 +128,10 @@ func main() {
 		log.Fatal(e)
 	}
 	dashboardKey := os.Getenv("DASHBOARD_ACCESS_KEY")
+	mcpKey := os.Getenv("MCP_ACCESS_KEY")
+	if mcpKey != "" && (len(mcpKey) < 32 || strings.ContainsAny(mcpKey, " \t\r\n")) {
+		log.Fatal("MCP_ACCESS_KEY must have at least 32 bytes and no whitespace")
+	}
 	if dashboardKey != "" && len(dashboardKey) < 32 {
 		log.Fatal("DASHBOARD_ACCESS_KEY must contain at least 32 bytes")
 	}
@@ -165,7 +169,16 @@ func main() {
 			log.Fatal(err)
 		}
 		d.register(mux)
-		go d.inventoryLoop(ctx)
+	}
+	if mcpKey != "" {
+		h, err := newMCPHandler(&s, mcpKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		mux.Handle("/mcp", h)
+	}
+	if dashboardKey != "" || mcpKey != "" {
+		go s.inventoryLoop(ctx)
 	}
 	mux.HandleFunc("POST /webhook", s.webhook)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
