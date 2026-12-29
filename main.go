@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.yaml.in/yaml/v3"
 )
@@ -33,13 +34,27 @@ type Policy struct {
 	Prerequisites, Candidate []Gate
 	AllowSkip                []string `yaml:"allow_skip"`
 }
+type workerCount int
+
+// Zero is reserved for an omitted class limit. Don't silently truncate YAML floats.
+func (n *workerCount) UnmarshalYAML(node *yaml.Node) error {
+	var v int
+	if node.ShortTag() != "!!int" || node.Decode(&v) != nil || v < 1 || v > 32 {
+		return fmt.Errorf("line %d: worker count must be an integer from 1 to 32", node.Line)
+	}
+	*n = workerCount(v)
+	return nil
+}
+
 type Config struct {
-	Workers int
-	Timeout int    `yaml:"timeout_seconds"`
-	Review  string `yaml:"review_model"`
-	Coding  string `yaml:"coding_model"`
-	Sandbox Sandbox
-	Repos   map[string]Policy
+	Workers       workerCount
+	ReviewWorkers workerCount `yaml:"review_workers"`
+	RepairWorkers workerCount `yaml:"repair_workers"`
+	Timeout       int         `yaml:"timeout_seconds"`
+	Review        string      `yaml:"review_model"`
+	Coding        string      `yaml:"coding_model"`
+	Sandbox       Sandbox
+	Repos         map[string]Policy
 }
 type Sandbox struct {
 	Image, Network string
@@ -67,7 +82,16 @@ func config(data []byte) (Config, error) {
 		return c, err
 	}
 	bad := errors.New("invalid config: check workers, timeout, models, sandbox and repo policies")
-	if d.Decode(new(any)) != io.EOF || c.Workers < 1 || c.Workers > 32 || c.Timeout < 30 || c.Timeout > 1800 || len(c.Repos) == 0 {
+	if c.ReviewWorkers == 0 {
+		c.ReviewWorkers = c.Workers
+	}
+	if c.RepairWorkers == 0 {
+		c.RepairWorkers = c.Workers
+	}
+	if c.ReviewWorkers > c.Workers || c.RepairWorkers > c.Workers {
+		return c, errors.New("review_workers and repair_workers must each be <= workers")
+	}
+	if d.Decode(new(any)) != io.EOF || c.Timeout < 30 || c.Timeout > 1800 || len(c.Repos) == 0 {
 		return c, bad
 	}
 	for _, m := range []string{c.Review, c.Coding} {
@@ -115,6 +139,55 @@ type Service struct {
 //go:embed schema.sql
 var schema string
 
+func (s *Service) openDB(ctx context.Context, url string) error {
+	cfg, e := pgxpool.ParseConfig(url)
+	if e != nil {
+		return e
+	}
+	// Each execution pins a connection. Keep room for webhook ingestion,
+	// health checks and the dashboard even at full utilization.
+	need := int32(s.Workers) + 4
+	if cfg.MaxConns < need {
+		// pgxpool consumes pool_max_conns when parsing the URL.
+		raw, err := pgx.ParseConfig(url)
+		if err != nil {
+			return err
+		}
+		if _, explicit := raw.RuntimeParams["pool_max_conns"]; explicit {
+			return fmt.Errorf("pool_max_conns must be at least %d", need)
+		}
+		cfg.MaxConns = need
+	}
+	s.db, e = pgxpool.NewWithConfig(ctx, cfg)
+	if e != nil {
+		return e
+	}
+	if e = s.bootstrap(ctx); e != nil {
+		s.db.Close()
+	}
+	return e
+}
+
+func (s *Service) bootstrap(ctx context.Context) error {
+	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// "doov", 0: serialize even concurrent first starts. Avoid taking
+		// ALTER TABLE locks on jobs held by already-running replicas.
+		if _, e := tx.Exec(ctx, `select pg_advisory_xact_lock(1685024630, 0)`); e != nil {
+			return e
+		}
+		if _, e := tx.Exec(ctx, `create table if not exists doov_migrations(version int primary key)`); e != nil {
+			return e
+		}
+		// Bump the version when extending the idempotent schema.
+		tag, e := tx.Exec(ctx, `insert into doov_migrations values(1) on conflict do nothing`)
+		if e != nil || tag.RowsAffected() == 0 {
+			return e
+		}
+		_, e = tx.Exec(ctx, schema)
+		return e
+	})
+}
+
 func main() {
 	file := flag.String("config", "doov.yaml", "trusted policy")
 	validate := flag.Bool("validate", false, "validate configuration and exit")
@@ -152,11 +225,7 @@ func main() {
 		log.Fatal(e)
 	}
 	ctx := context.Background()
-	s.db, e = pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
-	if e != nil {
-		log.Fatal(e)
-	}
-	if _, e = s.db.Exec(ctx, schema); e != nil {
+	if e = s.openDB(ctx, os.Getenv("DATABASE_URL")); e != nil {
 		log.Fatal(e)
 	}
 	for range c.Workers {
