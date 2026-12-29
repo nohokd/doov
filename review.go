@@ -290,14 +290,15 @@ func (t *task) respond(a PR, w *work, fs []Finding, text string, usage []Usage, 
 	if e = t.exec(`update prs set cycles=cycles+1,expected=$3 where repo=$1 and num=$2`, t.Repo, a.Num, commit); e != nil {
 		return e
 	}
+	// Recheck after patch/evidence validation, including challenge-only replies.
+	if e = t.fresh(a.Snapshot); e != nil {
+		return e
+	}
 	if commit == "" {
 		if e = t.status(a.Snapshot, "verify"); e != nil {
 			return e
 		}
 		return t.add("verify", a.Snapshot, r.Answers)
-	}
-	if e = t.fresh(a.Snapshot); e != nil {
-		return e
 	}
 	if e = w.push(a.Branch, a.Head, commit); e != nil {
 		return fmt.Errorf("repair push: %w", e)

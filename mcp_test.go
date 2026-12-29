@@ -45,6 +45,34 @@ func TestMCPAuthentication(t *testing.T) {
 	if w.Code != 403 {
 		t.Fatal(w.Code)
 	}
+	r.Header.Del("Origin")
+	r.Header.Add("Authorization", "Bearer "+key)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatal("duplicate authorization", w.Code)
+	}
+}
+
+func TestMCPRequestLimit(t *testing.T) {
+	key := strings.Repeat("m", 32)
+	h, e := newMCPHandler(&Service{}, key)
+	must(t, e)
+	for _, chunked := range []bool{false, true} {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + strings.Repeat(" ", 64<<10)
+		r := httptest.NewRequest("POST", "https://doov.example/mcp", strings.NewReader(body))
+		if chunked {
+			r.ContentLength = -1
+		}
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized request (chunked=%t): %d", chunked, w.Code)
+		}
+	}
 }
 
 func TestMCPPostgres(t *testing.T) {
@@ -55,6 +83,7 @@ func TestMCPPostgres(t *testing.T) {
 	ctx := t.Context()
 	cfg, e := pgxpool.ParseConfig(dsn)
 	must(t, e)
+	cfg.MaxConns = max(cfg.MaxConns, 2) // concurrent inventory refresh and MCP read
 	name := fmt.Sprintf("test_mcp_%d", os.Getpid())
 	cfg.ConnConfig.RuntimeParams["search_path"] = name
 	db, e := pgxpool.NewWithConfig(ctx, cfg)
@@ -170,11 +199,40 @@ func TestMCPPostgres(t *testing.T) {
 	if len(jobs["items"].([]any)) != 1 {
 		t.Fatal(jobs)
 	}
-	_, e = db.Exec(ctx, `update dashboard_prs set head=$2 where repo=$1 and num=1`, repo, strings.Repeat("c", 40))
+	refresh, e := db.Begin(ctx)
+	must(t, e)
+	defer refresh.Rollback(context.Background())
+	_, e = refresh.Exec(ctx, `update dashboard_prs set head=$2 where repo=$1 and num=1`, repo, strings.Repeat("c", 40))
 	must(t, e)
 	detail = call("get_pull_request", object{"repo": repo, "number": 1})["status"].(map[string]any)
-	if detail["inventory"].(map[string]any)["status"] != "not reviewed" {
-		t.Fatal("stale approval displayed")
+	if detail["inventory"].(map[string]any)["status"] != "candidate CI" || detail["active_candidate"] == nil {
+		t.Fatal("uncommitted inventory refresh affected MCP")
+	}
+	must(t, refresh.Commit(ctx))
+	detail = call("get_pull_request", object{"repo": repo, "number": 1})["status"].(map[string]any)
+	if detail["inventory"].(map[string]any)["status"] != "not reviewed" || detail["active_candidate"] != nil {
+		t.Error("stale approval or candidate displayed after head change")
+	}
+	// A draft/close invalidation revokes an approval even if the PR reopens
+	// with the same head before the exclusive worker processes the event.
+	_, e = db.Exec(ctx, `update dashboard_prs set head=$2 where repo=$1 and num=1`, repo, head)
+	must(t, e)
+	_, e = db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values($1,1,'invalidate','draft','{}')`, repo)
+	must(t, e)
+	detail = call("get_pull_request", object{"repo": repo, "number": 1})["status"].(map[string]any)
+	if detail["inventory"].(map[string]any)["status"] != "not reviewed" || detail["active_candidate"] != nil {
+		t.Error("approval or candidate displayed during pending invalidation")
+	}
+	queue = call("get_merge_queue", object{"repo": repo})["queue"].(map[string]any)
+	approved := queue["approved_prs"].([]any)
+	if len(approved) != 1 || approved[0].(map[string]any)["inventory_status"] != "not reviewed" {
+		t.Error("recorded queue approval missing current invalidation status")
+	}
+	_, e = db.Exec(ctx, `update prs set generation=(select max(id) from jobs where repo=$1) where repo=$1 and num=1`, repo)
+	must(t, e)
+	detail = call("get_pull_request", object{"repo": repo, "number": 1})["status"].(map[string]any)
+	if detail["active_candidate"] == nil {
+		t.Error("old invalidation suppressed a newer review")
 	}
 	bad, e := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_pull_requests", Arguments: object{"repo": "removed/private"}})
 	must(t, e)
@@ -188,7 +246,7 @@ func TestMCPPostgres(t *testing.T) {
 	}
 	var count int
 	must(t, db.QueryRow(ctx, "select count(*) from jobs where repo=$1", repo).Scan(&count))
-	if count != 27 {
+	if count != 28 {
 		t.Fatal("MCP mutated jobs")
 	}
 	// A legacy client must also be able to initialize using the same bearer key.

@@ -158,7 +158,12 @@ func (m mcpStatus) read(ctx context.Context, fn func(context.Context, pgx.Tx) er
 
 // Keep lifecycle/commit freshness consistent with the dashboard. Inventory
 // never authorizes a merge; stale/unknown inventory is explicitly returned.
-const mcpVisible = `with visible as (
+// Match task.fresh even when a PR reopens at the same SHA while the
+// invalidation job is waiting behind another worker.
+const mcpVisible = `with invalidations as (
+ select repo,num,max(id) as id from jobs
+ where repo=any($1::text[]) and kind='invalidate' and state!='done' group by repo,num
+), visible as (
  select p.repo,p.num as number,p.title,p.github_state,p.draft,p.head,p.base,p.target,p.branch,p.updated,p.merged_at,
  case when p.merged_at is not null then 'merged'
  when p.github_state='closed' then 'closed'
@@ -166,13 +171,16 @@ const mcpVisible = `with visible as (
  when p.target<>($2::jsonb->>p.repo) then 'other target'
  when r.status is null or r.snapshot->>'Head' is distinct from p.head or r.snapshot->>'Base' is distinct from p.base
    or r.snapshot->>'Target' is distinct from p.target or r.snapshot->>'Branch' is distinct from p.branch then 'not reviewed'
- when r.status='OK' and exists(select from candidates c where c.repo=p.repo and c.target=p.target and c.state='testing'
-   and c.members @> jsonb_build_array(jsonb_build_object('Num',p.num,'Head',p.head,'Base',p.base))) then 'candidate CI'
+ when r.status='OK' and i.id>r.generation then 'not reviewed'
+ when r.status='OK' and c.state='testing' then 'candidate CI'
  when r.status='merged' then 'merge submitted'
  else r.status end as status,
  coalesce(r.cycles,0) as repair_rounds,coalesce(r.hot,false) as hotfix,
  ds.synced as inventory_synced,coalesce(ds.error,'') as inventory_error
  from dashboard_prs p left join prs r on r.repo=p.repo and r.num=p.num left join dashboard_sync ds on ds.repo=p.repo
+ left join invalidations i on i.repo=p.repo and i.num=p.num
+ left join candidates c on c.repo=p.repo and c.target=p.target and c.base=p.base and c.state='testing'
+   and c.members @> jsonb_build_array(r.snapshot)
  where p.repo=any($1::text[]) and (p.merged_at is null or p.merged_at>=now()-interval '7 days')
 )`
 
@@ -259,7 +267,9 @@ func (m mcpStatus) getPR(ctx context.Context, in mcpPRRef) (any, error) {
  ) f),'[]'::jsonb),
  'findings_total',(select count(*) from findings where repo=$4 and num=$3),
  'active_candidate',(select jsonb_build_object('id',id,'target',target,'state',state,'sha',sha,'base',base,'branch',branch,'members',members,'created',created)
-   from candidates where repo=$4 and target=$2::jsonb->>$4 and state in ('building','testing') and members @> jsonb_build_array(jsonb_build_object('Num',$3::int)) order by id desc limit 1),
+   from candidates c where repo=$4 and target=$2::jsonb->>$4 and state in ('building','testing')
+   and exists(select from visible v join prs r on r.repo=v.repo and r.num=v.number
+     where v.number=$3 and v.status in ('OK','candidate CI') and c.base=v.base and c.members @> jsonb_build_array(r.snapshot))),
  'recent_jobs',coalesce((select jsonb_agg(to_jsonb(j) order by j.id desc) from (
    select id,kind,state,tries,due,left(coalesce(error,''),1000) as error from jobs where repo=$4 and num=$3 order by id desc limit 5
  ) j),'[]'::jsonb)
@@ -283,7 +293,7 @@ func (m mcpStatus) queue(ctx context.Context, in mcpQueueInput) (any, error) {
 	var data json.RawMessage
 	e = m.read(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var er error
-		data, er = mcpJSON(ctx, tx, `with active as (
+		data, er = mcpJSON(ctx, tx, mcpVisible+`, active as (
    select id,repo,target,base,sha,branch,state,members,created from candidates where repo=any($1::text[]) and target=$2::jsonb->>repo and state in ('building','testing')
  ), approved as (
    select repo,num as number,ticket,hot,solo,skip_gate,snapshot->>'Head' as head,snapshot->>'Base' as base,
@@ -293,7 +303,8 @@ func (m mcpStatus) queue(ctx context.Context, in mcpQueueInput) (any, error) {
  ap as (select * from approved order by repo,hot desc,ticket limit $3 offset $4)
  select jsonb_build_object('active_candidates',coalesce((select jsonb_agg(to_jsonb(ac) order by repo,id) from ac),'[]'::jsonb),
   'active_total',(select count(*) from active),
-  'approved_prs',coalesce((select jsonb_agg(to_jsonb(ap) order by repo,hot desc,ticket) from ap),'[]'::jsonb),
+  'approved_prs',coalesce((select jsonb_agg(to_jsonb(ap) || jsonb_build_object('inventory_status',v.status)
+    order by ap.repo,ap.hot desc,ap.ticket) from ap left join visible v using(repo,number)),'[]'::jsonb),
   'approved_total',(select count(*) from approved),
   'next_page',case when greatest((select count(*) from active),(select count(*) from approved))>($3+$4) then ($4/$3)+2 else null end)`, names, targets, mcpPage, offset)
 		return er
@@ -301,7 +312,7 @@ func (m mcpStatus) queue(ctx context.Context, in mcpQueueInput) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	return object{"queue": data, "note": "Recorded OK PRs are ordered per repo (hotfix first, then FIFO ticket). This is not a guarantee of eligibility: live mode, fresh review, CI gates and current head/base are rechecked by the merge worker."}, nil
+	return object{"queue": data, "note": "Recorded OK PRs are ordered per repo (hotfix first, then FIFO ticket). Check inventory_status for superseded reviews; null means no inventory entry. The merge worker rechecks live mode, fresh review, CI gates and current head/base."}, nil
 }
 func (m mcpStatus) activity(ctx context.Context, in mcpActivityInput) (any, error) {
 	if in.Number < 0 || in.BeforeID < 0 || len(in.Kind) > 100 || in.Number > 0 && in.Repo == "" {
