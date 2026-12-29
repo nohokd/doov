@@ -8,6 +8,7 @@ AI-powered GitHub PR reviews, repairs and merge queues. Self-hosted, multi-repos
 
 - `OK` → eligible for merge queue; `MUST_FIX` → AI repair/challenge; `HUMAN_NEEDED` → maintainer decision.
 - Drafts are ignored; new commits invalidate old reviews. Three automated repair rounds max.
+- Parallel reviews and repairs on different PRs in one repository, with separate limits and a shared worker cap.
 - FIFO queue, configurable batches (1–4 PRs), conflict repair, hotfix priority and optional limited emergency bypass.
 - Optional read-only live dashboard at `/dashboard`.
 
@@ -42,6 +43,9 @@ cp doov.yaml local.yaml
 In [doov.yaml](doov.yaml), replace the example repository, installation ID and branch. The target is mandatory; it need not be `main`.
 
 ```yaml
+workers: 3
+review_workers: 2
+repair_workers: 2
 repos:
   your-account/your-repository:
     installation: 12345 # GitHub App installation ID
@@ -59,6 +63,8 @@ repos:
 ```
 
 Use the actual names/producer App IDs from GitHub check runs, not arbitrary status names. Keep the rest of the example configuration. Add more repositories under `repos` as needed.
+
+`workers` caps all running jobs across repositories (1–32, default **2**, example **3**). `review_workers` covers reviews and verification; `repair_workers` covers fixes and conflict resolution. Each defaults to `workers` and can be set from 1 to `workers`. With the example, two reviews and one repair can run together, or one review and two repairs. Queue and other control jobs run exclusively within their repository. **Upgrading?** Stop all old instances before starting the new version. See [worker limits and upgrades](docs/operations.md#worker-limits-and-upgrades).
 
 ### 3. Set up CI
 
@@ -118,6 +124,5 @@ Use the exact full head SHA. See [commands and safety rules](docs/operations.md#
 
 ## Known limitations / roadmap
 
-- One active job per repository today. Different repositories run concurrently. Planned: parallel reviews/repairs in isolated worktrees with per-PR locks, while merging stays serialized per target.
 - **Planned `REVIEW.md`:** allow each repository to define its review guidance (coding conventions, tests, architectural rules, project-specific risks). It should be read from the trusted target/base commit, never changed by a PR to influence its own review, and must not bypass Doov's mandatory safety rules. Not implemented yet.
 - GitHub, Docker and live deployment must be validated on a disposable installation. [Operations reference](docs/operations.md) explains remaining operational limits and security requirements.

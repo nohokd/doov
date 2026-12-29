@@ -1,4 +1,6 @@
-workers: 3
+workers: 3 # total across all jobs and repositories (default 2)
+review_workers: 2 # review + verify; defaults to workers
+repair_workers: 2 # repair + conflict; defaults to workers
 timeout_seconds: 600 # whole job, including sandbox and Git
 review_model: openai/gpt-6.3-astra#low
 coding_model: openai/gpt-6.3-astra#medium
