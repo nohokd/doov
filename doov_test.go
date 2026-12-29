@@ -296,7 +296,8 @@ func TestFresh(t *testing.T) {
 		t.Fatal("head drift")
 	}
 }
-func TestPostgres(t *testing.T) {
+func postgres(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("DOOV_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set DOOV_TEST_DATABASE_URL for isolated schema")
@@ -306,16 +307,23 @@ func TestPostgres(t *testing.T) {
 	must(t, e)
 	name := "test_" + strings.ReplaceAll(t.Name(), " ", "_") + fmt.Sprint(os.Getpid())
 	cfg.ConnConfig.RuntimeParams["search_path"] = name
+	cfg.MaxConns = max(cfg.MaxConns, 12)
 	db, e := pgxpool.NewWithConfig(ctx, cfg)
 	must(t, e)
-	defer db.Close()
+	t.Cleanup(db.Close)
 	_, e = db.Exec(ctx, "create schema "+name)
 	must(t, e)
-	defer db.Exec(ctx, "drop schema "+name+" cascade")
-	_, e = db.Exec(ctx, schema)
+	t.Cleanup(func() { _, e := db.Exec(ctx, "drop schema "+name+" cascade"); must(t, e) })
+	return db
+}
+
+func TestPostgres(t *testing.T) {
+	db := postgres(t)
+	ctx := t.Context()
+	_, e := db.Exec(ctx, schema)
 	must(t, e)
 	repo := "example/project"
-	s := Service{db: db, secret: []byte("secret"), Config: Config{Repos: map[string]Policy{repo: {Installation: 123}}}}
+	s := Service{db: db, secret: []byte("secret"), Config: Config{Workers: 3, ReviewWorkers: 2, RepairWorkers: 2, Timeout: 30, Repos: map[string]Policy{repo: {Installation: 123}}}}
 	for i := range 3 {
 		body := `{"action":"opened","number":1,"installation":{"id":123},"repository":{"full_name":"example/project"}}`
 		r := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
@@ -341,7 +349,11 @@ func TestPostgres(t *testing.T) {
 	must(t, e)
 	var j Job
 	take := func() error {
-		return db.QueryRow(ctx, claim, 120).Scan(&j.ID, &j.Repo, &j.N, &j.Kind, &j.Tries, &j.Payload)
+		next, e := s.take(ctx)
+		if e == nil {
+			j = next
+		}
+		return e
 	}
 	for i := 1; i <= 3; i++ {
 		must(t, take())
@@ -384,7 +396,7 @@ func TestPostgres(t *testing.T) {
 	must(t, e)
 	defer tx.Rollback(ctx)
 	x := task{Context: ctx, Tx: tx, Job: j, s: &s}
-	a := Snapshot{Num: 1, Head: head, Base: base, Ready: true}
+	a := Snapshot{1, head, base, "feat", "main", repo, true}
 	must(t, x.reset(PR{}, a))
 	p, e := x.load(1)
 	must(t, e)
@@ -451,7 +463,25 @@ func TestPostgres(t *testing.T) {
 	must(t, e)
 	_, e = w.commit("fixture")
 	must(t, e)
-	must(t, x.respond(p, &w, active, `{"Answers":[{"ID":"race","Path":"main.go","Line":1,"Reason":"mutex","Action":"challenge"}],"Patch":""}`, nil, false))
+	x.Target, x.gh.repo = "main", repo
+	old := client
+	defer func() { client = old }()
+	currentBase := head
+	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		b := fmt.Sprintf(`{"number":1,"state":"open","draft":false,"head":{"ref":"feat","sha":%q,"repo":{"full_name":%q}},"base":{"ref":"main","sha":%q,"repo":{"full_name":%q}}}`, head, repo, currentBase, repo)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(b))}, nil
+	})}
+	const challenge = `{"Answers":[{"ID":"race","Path":"main.go","Line":1,"Reason":"mutex","Action":"challenge"}],"Patch":""}`
+	e = pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+		y := x
+		y.Tx = savepoint
+		return y.respond(p, &w, active, challenge, nil, false)
+	})
+	if !errors.Is(e, stale) {
+		t.Fatal("accepted a challenge after the target moved", e)
+	}
+	currentBase = base
+	must(t, x.respond(p, &w, active, challenge, nil, false))
 	p, e = x.load(1)
 	must(t, e)
 	if p.Status != "verify" || p.Cycles != 1 {

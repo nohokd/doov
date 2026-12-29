@@ -13,7 +13,13 @@ create table if not exists jobs(
 );
 alter table prs add column if not exists generation bigint not null default 0;
 create unique index if not exists work_key on jobs(repo,key) where state in ('waiting','running');
-create unique index if not exists one_worker on jobs(repo) where state='running';
+-- Old running claims have no start time. Keep them exclusive until recovered.
+alter table jobs add column if not exists started_at timestamptz;
+create unique index if not exists one_pr_worker on jobs(repo,num) where state='running';
+-- A push is only allowed to a branch in the job's own repository.
+create unique index if not exists one_branch_writer on jobs(repo,(payload #>> '{Snapshot,Branch}'))
+ where state='running' and kind in ('repair','conflict');
+drop index if exists one_worker;
 create index if not exists pending on jobs(due,id) where state='waiting';
 create table if not exists runs(
  id bigserial primary key,repo text,num int,head text,base text,role text,result jsonb,created timestamptz default now()
