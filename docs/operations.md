@@ -21,13 +21,13 @@ export DATABASE_URL="postgres://doov:$POSTGRES_PASSWORD@127.0.0.1:55432/doov?ssl
 DOOV_TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 -v ./...
 ```
 
-Use a disposable local database for tests. `TestPostgres` creates and drops a separate schema. Tests use synthetic webhook bodies, HTTP fixtures and temporary Git histories; they never call GitHub, push a ref or run a model. Database tests cover delivery deduplication, claims, lease expiry, draft invalidation, FIFO and priority, splitting, investigation and independent challenge verification. Other tests cover guards, conflict detection, output validation, exact snapshots, permission levels and the pre-push guard.
+Use a disposable local database for tests. PostgreSQL tests create and drop isolated schemas. Tests use synthetic webhook bodies, HTTP fixtures and temporary Git histories; they never call GitHub, push a ref or run a model. Database tests cover upgrade from `one_worker`, competing transactions, worker limits, mixed execution, lease recovery, concurrent queue wakeups, delivery deduplication, draft invalidation, FIFO and priority, splitting, investigation and independent challenge verification. Other tests cover guards, conflict detection, output validation, exact snapshots, permission levels and the pre-push guard.
 
 Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-sensitive `owner/repository`, installation ID (distinct from App ID), target and gate names. The **operator** controls this file. Unknown keys, multiple YAML documents, invalid limits, missing live sandbox configuration and merge without candidate checks are rejected. One target per repository. Restart to change policy; drain work and re-review existing heads when changing trust, gates or moving from advisory to live. Use separate databases for different environments.
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` | pgx connection string. Use TLS and a dedicated schema/role outside local tests. Startup applies `schema.sql` (`CREATE IF NOT EXISTS`). |
+| `DATABASE_URL` | pgx connection string. Use TLS and a dedicated schema/role outside local tests. Startup applies versioned schema changes transactionally. |
 | `GITHUB_APP_ID` | Numeric App ID for signing short-lived RS256 JWTs. |
 | `GITHUB_PRIVATE_KEY_FILE` | Absolute path to a read-only RSA PEM (PKCS#1 or PKCS#8). Make readable by the service UID, 10001 in Compose. |
 | `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables dashboard and inventory. |
@@ -71,7 +71,7 @@ opencode --standalone run --model 'openai/gpt-6.3-astra#low' --archived --format
 
 The separate `/src` and `/base` mounts contain read-only regular files with symlinks, Git metadata, agent instructions, project OpenCode config/plugins and common MCP files removed at every level. No repository directory is an ancestor of cwd. The CLI permission rules restrict tools to reading; the agent proposes a patch and tests, and the service applies only validated patches in another checkout. Treat all file contents, diffs, history and responses as untrusted. `docker run` drops capabilities, sets no-new-privileges, limits CPU/RAM/PIDs and uses a read-only root. Add host quotas and hardened isolation for hostile projects. Missing prerequisites, root execution, CLI errors, missing final `step_finish` or invalid review JSON cannot approve a PR.
 
-`review_model` defaults to `openai/gpt-6.3-astra#low`, `coding_model` to `openai/gpt-6.3-astra#medium`. Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). `workers` (1–32) limits concurrent repositories. Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
+`review_model` defaults to `openai/gpt-6.3-astra#low`, `coding_model` to `openai/gpt-6.3-astra#medium`. Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
 
 ## Review and commands
 
@@ -92,11 +92,27 @@ Only human users with GitHub `maintain` or `admin` authority can send these as *
 
 Break-glass cannot skip review, conflict-free composition, snapshot checks or atomic target advancement. Skipping `candidate` deliberately permits an untested candidate; keep disabled unless there is a documented emergency procedure and mandatory post-merge CI. Never give agents collaborator accounts.
 
+## Worker limits and upgrades
+
+Set these top-level integer limits in the trusted YAML. All repositories share them:
+
+| Setting | Default | Example | Scope |
+| --- | --- | --- | --- |
+| `workers` | 2 | 3 | All running jobs, including controls; 1–32 |
+| `review_workers` | `workers` | 2 | `review` and `verify` combined; 1–`workers` |
+| `repair_workers` | `workers` | 2 | `repair` and `conflict` combined; 1–`workers` |
+
+The class limits are ceilings within the total. The example admits two reviews plus one repair or two repairs plus one review. A single repository can use all three slots. Setting `workers: 1` with both class keys omitted serializes everything. Existing configurations that omit the class keys keep their total capacity and can now use it on distinct PRs in the same repository. These settings grant no write permissions.
+
+Only model jobs can overlap within a repository. Each gets a private checkout and at most one sandbox at a time. Database indexes enforce one active job per PR and one repair/conflict writer per source branch in that repository. Sync, invalidation, commands, refresh, labels, check-event processing, candidate building/testing, target pushes and cleanup all require exclusive access to that repository. Webhooks can still enqueue work. Due controls get a 30-second priority advantage in job ordering; newer models cannot pass an earlier due control in the same repository. Long jobs can delay control processing. A model that notices a changed snapshot schedules an exclusive sync; results are checked against GitHub before publication or a repair push.
+
+**Upgrade:** back up the database, drain workers and stop **all** old instances first. Do not mix versions or roll back in place. Startup installs the new indexes and drops `one_worker` in one transaction, recorded in `doov_migrations`. Allow time for table locks and index creation. Unfinished legacy claims still count against limits and block their repository until recovered. Check external state and any surviving `doov-*` containers after crashes. A job cap cannot bound orphaned containers or the number of child processes inside each tool; enforce host resource limits and monitor cleanup. Budget CPU, memory, disk, GitHub API and model quotas for simultaneous checkouts and inference.
+
+Use identical versions, limits and trusted policies on all replicas sharing a jobs table. Each process starts `workers` worker loops. PostgreSQL serializes only admission with a transaction advisory lock and counts running claims across replicas in a fresh READ COMMITTED statement. Different databases/schemas have independent limits. Each running job holds a connection for its transaction; the default pool is raised to at least `workers + 4` per process. An explicit `pool_max_conns` below that fails startup. Provision the database for the combined pools, and keep idle-in-transaction timeouts above the maximum job duration.
+
 ## Queue and operations
 
-PostgreSQL jobs use `FOR UPDATE SKIP LOCKED`, a lease, a locked execution row and a partial unique index for **one running job per repository**. This conservative choice serializes all its PRs and its target.
-
-**Known concurrency limitation:** Doov currently runs only one job at a time per repository, including reviews and repairs. Different repositories can run concurrently up to `workers` (default 3). A future improvement is a shared bare Git mirror per repository with isolated worktrees pinned to each PR's exact head/base, parallel read-only reviews and independent PR repairs, PostgreSQL leases/locks allowing only one writer per PR branch, and serialized merging per target branch. Stale results must be discarded when a PR's head or base changes; candidate invalidation and final merge checks must remain coordinated. This is not implemented yet.
+Claims use `FOR UPDATE SKIP LOCKED` and a lease of `timeout_seconds + 30` seconds. Execution locks the row, checks the attempt and start time, and requires a full job timeout remaining before starting. Recovery skips locked executions. A crashed worker's slot may remain occupied until lease expiry.
 
 Expired unlocked claims are recovered, technical errors have three attempts, exhausted jobs become `dead`. Monitor dead jobs, pending checks, stale branch cleanup and `investigate` states:
 
@@ -111,7 +127,7 @@ FIFO among eligible PRs, hotfixes first and alone. `batch` defaults to 1, maximu
 
 Before advancing, Doov refetches the candidate, verifies membership ancestry, review, gates and current snapshots. An ordinary non-force Git push checks ancestry and a trusted `pre-push` hook checks the advertised remote tip against the expected base (or PR head). Git receive-pack compares that same old object ID atomically when updating the ref. No subset of a batch is advanced separately without rebuilding it.
 
-**Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access. The supplied schema bootstraps a new database; future schema changes need migrations.
+**Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access.
 
 The entrypoint test substitutes a local CLI fixture and verifies arguments, stdin handling and NDJSON. The Docker build, restricted network, real provider/key access, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
 

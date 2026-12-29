@@ -161,18 +161,71 @@ type Job struct {
 	ID         int64
 	Repo, Kind string
 	N, Tries   int
+	Started    time.Time
 	Payload
 }
 
-const claim = `with available as (
- select j.id from jobs j join repos r on r.name=j.repo
- where j.state='waiting' and j.due<=now()
- and not exists(select from jobs a where a.repo=j.repo and a.state='running')
- order by j.due,j.id limit 1 for update of r,j skip locked
-) update jobs set state='running',tries=tries+1,lease=now()+$1*interval '1 second'
- where id=(select id from available) returning id,repo,num,kind,tries,payload`
+// Only these four kinds may share a repository. Unrecognized kinds are
+// exclusive. Give controls a bounded head start to drain bursts of sync/labels
+// before starting long jobs. Never let newer models bypass a waiting control.
+const modelKinds = `('review','verify','repair','conflict')`
+const claim = `with active as materialized (
+ select repo,num,kind,started_at,payload #>> '{Snapshot,Branch}' as branch
+ from jobs where state='running'
+), first_control as (
+ select distinct on (repo) repo,due,id from jobs
+ where state='waiting' and due<=statement_timestamp() and kind not in ` + modelKinds + `
+ order by repo,due,id
+), available as (
+ select j.id from jobs j left join first_control c on c.repo=j.repo
+ where j.state='waiting' and j.due<=statement_timestamp() and j.repo is not null
+ and (select count(*) from active) < $2
+ and case
+   when j.kind in ('review','verify') then (select count(*) from active where kind in ('review','verify')) < $3
+   when j.kind in ('repair','conflict') then (select count(*) from active where kind in ('repair','conflict')) < $4
+   else true end
+ and (j.kind not in ` + modelKinds + ` or c.id is null or (j.due,j.id)<(c.due,c.id))
+ and not exists (
+   select from active a where a.repo=j.repo and (
+     a.started_at is null or a.num=j.num or a.kind not in ` + modelKinds + ` or j.kind not in ` + modelKinds + `
+     or (a.kind in ('repair','conflict') and j.kind in ('repair','conflict')
+         and a.branch=j.payload #>> '{Snapshot,Branch}')
+   )
+ )
+ order by j.due + case when j.kind in ` + modelKinds + ` then interval '30 seconds' else interval '0' end,j.id
+ limit 1 for update of j skip locked
+) update jobs set state='running',tries=tries+1,started_at=clock_timestamp(),
+ lease=clock_timestamp()+$1*interval '1 second'
+ where id=(select id from available) returning id,repo,num,kind,tries,started_at`
 const recoverJobs = `update jobs set state=case when tries>=3 then 'dead' else 'waiting' end,error='expired lease'
- where id in (select id from jobs where state='running' and lease<now() for update skip locked)`
+ where id in (select id from jobs where state='running' and (lease is null or lease<=statement_timestamp()) for update skip locked)`
+
+// All replicas sharing the jobs table serialize admission, never execution.
+// READ COMMITTED takes a snapshot per statement: the lock MUST be acquired in
+// a separate statement so a waiter sees the previous claimant's commit.
+const admissionLock = `select pg_advisory_xact_lock(1685024630, 'jobs'::regclass::int)`
+
+func (s *Service) take(ctx context.Context) (Job, error) {
+	var j Job
+	e := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, admissionLock); e != nil {
+			return e
+		}
+		if _, e := tx.Exec(ctx, recoverJobs); e != nil {
+			return e
+		}
+		e := tx.QueryRow(ctx, claim, s.Timeout+30, s.Workers, s.ReviewWorkers, s.RepairWorkers).
+			Scan(&j.ID, &j.Repo, &j.N, &j.Kind, &j.Tries, &j.Started)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil // commit lease recovery even when nothing can run
+		}
+		return e
+	})
+	if e == nil && j.ID == 0 {
+		e = pgx.ErrNoRows
+	}
+	return j, e
+}
 
 type task struct {
 	context.Context
@@ -185,37 +238,54 @@ type task struct {
 }
 
 func (s *Service) worker(ctx context.Context) {
-	for {
-		var j Job
-		_, e := s.db.Exec(ctx, recoverJobs)
-		if e == nil {
-			e = s.db.QueryRow(ctx, claim, s.Timeout+30).Scan(&j.ID, &j.Repo, &j.N, &j.Kind, &j.Tries, &j.Payload)
-		}
+	for ctx.Err() == nil {
+		j, e := s.take(ctx)
 		if e != nil {
 			if !errors.Is(e, pgx.ErrNoRows) {
 				log.Print(e)
 			}
-			time.Sleep(time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 			continue
 		}
 		e = s.execute(ctx, j)
 		if e != nil {
 			log.Printf("job %d attempt %d: %v", j.ID, j.Tries, e)
-			_, e = s.db.Exec(ctx, `update jobs set state=case when tries>=3 then 'dead' else 'waiting' end,due=now()+tries*interval '10 seconds',error=$3 where id=$1 and tries=$2 and state='running'`, j.ID, j.Tries, e.Error())
+			e = s.retry(ctx, j, e)
 			if e != nil {
 				log.Print(e)
 			}
 		}
 	}
 }
+func (s *Service) retry(ctx context.Context, j Job, cause error) error {
+	// A successful queue poll resets tries, so also fence by claim time.
+	_, e := s.db.Exec(ctx, `update jobs set state=case when tries>=3 then 'dead' else 'waiting' end,
+	 due=now()+tries*interval '10 seconds',error=$3 where id=$1 and tries=$2 and started_at=$4 and state='running'`,
+		j.ID, j.Tries, cause.Error(), j.Started)
+	return e
+}
 func (s *Service) execute(parent context.Context, j Job) error {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(s.Timeout)*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		var id int64
-		if e := tx.QueryRow(ctx, `select id from jobs where id=$1 and tries=$2 and state='running' and lease>now() for update`, j.ID, j.Tries).Scan(&id); e != nil {
+	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Execute only the locked payload, with a full job timeout left on
+		// the lease. The branch used for admission must match Go's decoding.
+		var p Payload
+		var branch string
+		if e := tx.QueryRow(ctx, `select payload,coalesce(payload #>> '{Snapshot,Branch}','') from jobs
+		 where id=$1 and tries=$2 and repo=$3 and num=$4 and kind=$5 and state='running'
+		 and lease>clock_timestamp()+$6*interval '1 second' and started_at=$7 for update`,
+			j.ID, j.Tries, j.Repo, j.N, j.Kind, s.Timeout, j.Started).Scan(&p, &branch); e != nil {
 			return e
 		}
+		if branch != p.Snapshot.Branch {
+			return errors.New("job branch mismatch")
+		}
+		j.Payload = p
 		t := task{Context: ctx, Tx: tx, Job: j, Policy: s.Repos[j.Repo], s: s}
 		if t.Installation == 0 {
 			return errors.New("repository disabled")
@@ -264,6 +334,9 @@ func (t *task) run() error {
 		return t.exec(`insert into jobs(repo,num,kind,key,payload) select repo,num,'sync',concat('push:',num,':',$2::bigint),'{}' from prs where repo=$1 and status!='inactive' and ($3::text=$4::text or (snapshot->>'Source'=$1 and snapshot->>'Branch'=$3)) on conflict do nothing`, t.Repo, t.ID, t.Snapshot.Branch, t.Target)
 	case "queue":
 		return t.queue()
+	case "review", "verify", "repair", "conflict", "sync", "invalidate", "command":
+	default:
+		return fmt.Errorf("unknown job kind %q", t.Kind)
 	}
 	s, e := t.gh.current(t.Context, t.N, t.Policy)
 	if e != nil {
@@ -272,6 +345,18 @@ func (t *task) run() error {
 	a, e := t.load(t.N)
 	if e != nil {
 		return e
+	}
+	switch t.Kind {
+	case "review", "verify", "repair", "conflict":
+		if a.Snapshot != s {
+			// Reset can invalidate a shared candidate. Defer it to an
+			// exclusive job even if this worker noticed the change first.
+			return t.add("sync", s, nil)
+		}
+		if !s.Ready || s != t.Snapshot || t.ID < a.Generation || a.Status != t.Kind {
+			return nil
+		}
+		return t.model(a)
 	}
 	if t.Kind == "invalidate" && a.Status != "merged" {
 		// Even a short draft/close followed by reopening the same SHA
@@ -300,8 +385,5 @@ func (t *task) run() error {
 	if t.Kind == "sync" && a.Status == "pushed" && a.Expected != "" && a.Head != a.Expected {
 		return errors.New("waiting for repair head to become visible")
 	}
-	if t.Kind == "sync" || s != t.Snapshot || a.Status != t.Kind {
-		return nil
-	}
-	return t.model(a)
+	return nil
 }
