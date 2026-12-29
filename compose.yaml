@@ -26,6 +26,7 @@ services:
       GITHUB_PRIVATE_KEY_FILE: /run/secrets/app.pem
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       DASHBOARD_ACCESS_KEY: ${DASHBOARD_ACCESS_KEY:-}
+      MCP_ACCESS_KEY: ${MCP_ACCESS_KEY:-}
     volumes:
       - ${GITHUB_PRIVATE_KEY_FILE:-./app.pem}:/run/secrets/app.pem:ro
       - ${DOOV_CONFIG:-./doov.yaml}:/app/doov.yaml:ro

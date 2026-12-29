@@ -249,21 +249,21 @@ func (g github) inventory(ctx context.Context, now time.Time, full bool) (map[in
 	}
 	return list, nil
 }
-func (d *dashboard) syncRepo(ctx context.Context, repo string) error {
+func (s *Service) syncRepo(ctx context.Context, repo string) error {
 	// Scope this token to the configured repo and read-only PR metadata.
-	g, e := d.s.loginPermissions(ctx, repo, object{"pull_requests": "read"})
+	g, e := s.loginPermissions(ctx, repo, object{"pull_requests": "read"})
 	if e != nil {
 		return e
 	}
 	var initialized bool
-	if e := d.s.db.QueryRow(ctx, "select exists(select from dashboard_sync where repo=$1 and synced>=now()-interval '6 days')", repo).Scan(&initialized); e != nil {
+	if e := s.db.QueryRow(ctx, "select exists(select from dashboard_sync where repo=$1 and synced>=now()-interval '6 days')", repo).Scan(&initialized); e != nil {
 		return e
 	}
 	prs, e := g.inventory(ctx, time.Now(), !initialized)
 	if e != nil {
 		return e
 	}
-	return pgx.BeginFunc(ctx, d.s.db, func(tx pgx.Tx) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		if _, e := tx.Exec(ctx, "delete from dashboard_prs where repo=$1 and ($2::boolean or github_state='open' or merged_at is not null)", repo, !initialized); e != nil {
 			return e
 		}
@@ -276,16 +276,16 @@ func (d *dashboard) syncRepo(ctx context.Context, repo string) error {
 		return e
 	})
 }
-func (d *dashboard) inventoryLoop(ctx context.Context) {
+func (s *Service) inventoryLoop(ctx context.Context) {
 	for {
-		for repo := range d.s.Repos {
+		for repo := range s.Repos {
 			refresh, cancel := context.WithTimeout(ctx, 90*time.Second)
-			e := d.syncRepo(refresh, repo)
+			e := s.syncRepo(refresh, repo)
 			cancel()
 			if e != nil {
-				log.Printf("dashboard inventory %s: %v", repo, e)
+				log.Printf("PR inventory %s: %v", repo, e)
 				save, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, _ = d.s.db.Exec(save, `insert into dashboard_sync(repo,error) values($1,'Inventory refresh failed') on conflict(repo) do update set error=excluded.error`, repo)
+				_, _ = s.db.Exec(save, `insert into dashboard_sync(repo,error) values($1,'Inventory refresh failed') on conflict(repo) do update set error=excluded.error`, repo)
 				cancel()
 			}
 		}
