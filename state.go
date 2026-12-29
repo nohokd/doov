@@ -147,7 +147,7 @@ func (t *task) wake() error {
 	if e := enqueue(t.Context, t.Tx, t.Repo, 0, "queue", "poll", Payload{}); e != nil {
 		return e
 	}
-	return t.exec(`update jobs set due=now() where repo=$1 and kind='queue' and state='waiting'`, t.Repo)
+	return t.exec(`update jobs set due=clock_timestamp() where repo=$1 and kind='queue' and state='waiting' and due>clock_timestamp()`, t.Repo)
 }
 func (t *task) human(a PR, why string) error {
 	if _, e := t.record(a.Snapshot, "escalation", object{"reason": why}); e != nil {
