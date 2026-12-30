@@ -9,4 +9,4 @@ COPY --from=cli --chmod=0755 /cli/node_modules/@opencode/cli-linux-x64/bin/openc
 COPY --chmod=0555 agent.sh /usr/local/bin/doov-agent
 WORKDIR /tmp
 USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/doov-agent"]
+ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "/usr/local/bin/doov-agent"]
