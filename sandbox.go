@@ -110,19 +110,27 @@ func events(data []byte) (string, []Usage, error) {
 	}
 	return text.String(), usage, nil
 }
-func (s Sandbox) args(name, dir, base, model string) []string {
-	return []string{"--config", "/nonexistent", "run", "--name", name, "--pull=never", "--rm", "-i", "--network=" + s.Network,
+func (s Sandbox) args(name, dir, base, model, network string) []string {
+	return []string{"--config", "/nonexistent", "run", "--name", name, "--pull=never", "--rm", "-i", "--network=" + network,
+		"--log-driver=none", "--ulimit=core=0",
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=2", "--memory=2g",
 		"--user", userID(), "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777", "--workdir=/tmp",
 		"--mount", "type=bind,src=" + dir + ",dst=/src,readonly",
-		"--mount", "type=bind,src=" + base + ",dst=/base,readonly",
-		"--mount", "type=bind,src=" + s.KeyFile + ",dst=/run/doov-model.key,readonly", s.Image, model}
+		"--mount", "type=bind,src=" + base + ",dst=/base,readonly", s.Image, model}
 }
 func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, error) {
 	s := t.s.Sandbox
-	info, e := os.Lstat(s.KeyFile)
-	if !s.configured() || e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() == 0 || os.Getuid() == 0 {
+	model := t.s.Review
+	if writer {
+		model = t.s.Coding
+	}
+	route, e := s.route(model)
+	if e != nil || route.network == "" || os.Getuid() == 0 {
 		return "", nil, errors.New("sandbox unavailable")
+	}
+	key, e := route.key()
+	if e != nil {
+		return "", nil, e
 	}
 	dir, e := os.MkdirTemp("", "doov-src-")
 	if e != nil {
@@ -145,21 +153,18 @@ func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, erro
 	if e = copyTree(raw, base); e != nil {
 		return "", nil, e
 	}
-	model := t.s.Review
-	if writer {
-		model = t.s.Coding
-	}
 	var id [12]byte
 	if _, e = rand.Read(id[:]); e != nil {
 		return "", nil, e
 	}
 	name := "doov-" + hex.EncodeToString(id[:])
-	args := s.args(name, dir, base, model)
+	args := s.args(name, dir, base, model, route.network)
 	ctx, cancel := context.WithTimeout(t.Context, time.Duration(t.s.Timeout*8/10)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin"}
-	cmd.Stdin = strings.NewReader(prompt)
+	// The first line is consumed by agent.sh before it creates task.txt.
+	cmd.Stdin = io.MultiReader(strings.NewReader(key), strings.NewReader("\n"), strings.NewReader(prompt))
 	var out bounded
 	cmd.Stdout = &out
 	if e = cmd.Run(); e != nil {
@@ -170,5 +175,13 @@ func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, erro
 		_ = rm.Run()
 		return "", nil, errors.New("sandbox failed")
 	}
-	return events(out.buf.Bytes())
+	// Never publish echoed credentials or surface raw CLI diagnostics.
+	if bytes.Contains(out.buf.Bytes(), []byte(key)) {
+		return "", nil, errors.New("unsafe agent output")
+	}
+	text, usage, e := events(out.buf.Bytes())
+	if e != nil || strings.Contains(text, key) {
+		return "", nil, errors.New("invalid agent output")
+	}
+	return text, usage, nil
 }

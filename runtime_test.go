@@ -12,23 +12,27 @@ import (
 )
 
 func TestEntrypoint(t *testing.T) {
-	const model = "openai/gpt-6.3-astra#low"
 	dir := t.TempDir()
-	must(t, os.WriteFile(dir+"/key", []byte("fixture\n"), 0600))
 	// Exercise the actual image script. The stand-in checks stdin, file,
 	// working directory and arguments, and emits CLI-shaped JSON events.
 	const cli = `#!/bin/sh
 set -eu
+echo "$PWD" >"$TRACE"
 test "$#" = 10
-test "$*" = "--standalone run --model openai/gpt-6.3-astra#low --archived --format json --file task.txt Read task.txt and return only the requested JSON."
+test "$*" = "--standalone run --model $MODEL --archived --format json --file task.txt Read task.txt and return only the requested JSON."
 test "$PWD" = "$HOME"
-test "$OPENAI_API_KEY" = fixture
+test -z "${DEEPSEEK_API_KEY+x}${key+x}"
+case "$MODEL" in
+  openai/*) test "$OPENAI_API_KEY" = 'fixture\one$' && test -z "${OPENCODE_API_KEY+x}" || exit 1 ;;
+  opencode-go/*) test "$OPENCODE_API_KEY" = 'fixture\one$' && test -z "${OPENAI_API_KEY+x}" || exit 1 ;;
+  *) exit 1 ;;
+esac
 test "$OPENCODE_DISABLE_PROJECT_CONFIG" = 1
 test "$(stat -c %a task.txt)" = 600
 test "$(cat task.txt)" = 'untrusted $(exit 1)
 --variant'
 test -z "$(cat)"
-echo "$PWD" >"$TRACE"
+echo "${OPENAI_API_KEY-}${OPENCODE_API_KEY-}" >&2
 cat <<'EOF'
 {"type":"step_start","part":{"type":"step-start"}}
 {"type":"text","part":{"type":"text","text":"{\"Verdict\":\"OK\",\"Findings\":[],\"Resolved\":[]}"}}
@@ -36,15 +40,41 @@ cat <<'EOF'
 EOF
 `
 	must(t, os.WriteFile(dir+"/opencode", []byte(cli), 0700))
-	cmd := exec.Command("/bin/sh", "agent.sh", model)
-	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "TRACE=" + dir + "/trace", "DOOV_KEY_FILE=" + dir + "/key"}
-	cmd.Stdin = strings.NewReader("untrusted $(exit 1)\n--variant")
-	data, e := cmd.Output()
-	must(t, e)
-	trace, e := os.ReadFile(dir + "/trace")
-	must(t, e)
-	if _, e = os.Stat(strings.TrimSpace(string(trace))); !os.IsNotExist(e) {
-		t.Fatal("workspace left behind")
+	run := func(model, input string, ok bool) []byte {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", "agent.sh", model)
+		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "TRACE=" + dir + "/trace", "MODEL=" + model,
+			"OPENAI_API_KEY=stale", "OPENCODE_API_KEY=stale", "DEEPSEEK_API_KEY=stale", "key=stale"}
+		cmd.Stdin = strings.NewReader(input)
+		data, e := cmd.CombinedOutput()
+		if (e == nil) != ok || strings.Contains(string(data), "fixture") || strings.Contains(string(data), "stale") {
+			t.Fatalf("unexpected entrypoint result for %q: %v", model, e)
+		}
+		trace, e := os.ReadFile(dir + "/trace")
+		if !ok {
+			if !os.IsNotExist(e) {
+				t.Fatal("invalid request reached OpenCode")
+			}
+			return nil
+		}
+		must(t, e)
+		must(t, os.Remove(dir+"/trace"))
+		if _, e = os.Stat(strings.TrimSpace(string(trace))); !os.IsNotExist(e) {
+			t.Fatal("workspace left behind")
+		}
+		return data
+	}
+	const prompt = "untrusted $(exit 1)\n--variant"
+	const input = "fixture\\one$\n" + prompt
+	var data []byte
+	for _, model := range []string{"openai/gpt-6.3-astra#low", "opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro#high"} {
+		data = run(model, input, true)
+	}
+	for _, model := range invalidModels {
+		run(model, input, false)
+	}
+	for _, input := range []string{"", "fixture", "fixture\n", "\n" + prompt, "fixture x\n" + prompt, "fixture\r\n" + prompt, "fixture\t\n" + prompt} {
+		run("opencode-go/deepseek-v4-pro", input, false)
 	}
 	text, usage, e := events(data)
 	must(t, e)
@@ -59,16 +89,113 @@ EOF
 			t.Fatal("incomplete or failed run accepted")
 		}
 	}
-	s := Sandbox{"doov@sha256:" + strings.Repeat("f", 64), "doov-model-private", "/etc/doov/model/openai.key"}
-	args := s.args("test", "/a", "/b", model)
-	if !s.configured() || !slices.Equal(args[len(args)-2:], []string{s.Image, model}) || !slices.Contains(args, "--network=doov-model-private") || strings.Count(strings.Join(args, " "), ",readonly") != 3 {
-		t.Fatal(args)
-	}
-	for _, network := range []string{"", "host", "bridge", "default", "container:app"} {
-		s.Network = network
-		if s.configured() {
-			t.Fatal(network)
+}
+
+func TestSandboxArgs(t *testing.T) {
+	c, err := modelConfig(openModel, openModel, legacy, true)
+	must(t, err)
+	s := c.Sandbox
+	args := s.args("test", "/a", "/b", openModel, s.Network)
+	for _, required := range []string{
+		"--pull=never", "--rm", "-i", "--network=doov-model-private", "--read-only", "--cap-drop=ALL",
+		"--security-opt=no-new-privileges", "--log-driver=none", "--ulimit=core=0", "--pids-limit=128",
+		"--cpus=2", "--memory=2g", "--user", userID(), "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
+		"type=bind,src=/a,dst=/src,readonly", "type=bind,src=/b,dst=/base,readonly",
+	} {
+		if !slices.Contains(args, required) {
+			t.Fatalf("missing sandbox argument %s", required)
 		}
+	}
+	if !slices.Equal(args[len(args)-2:], []string{s.Image, openModel}) || strings.Contains(strings.Join(args, " "), "key") {
+		t.Fatal("incorrect image/model or unexpected key mount")
+	}
+}
+
+func TestMixedInference(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("sandbox refuses root workers")
+	}
+	// Substitute only the Docker executable. Exercise real Git snapshots and
+	// inspect the handoff in memory, without recording argv, env or stdin.
+	const docker = `#!/bin/sh
+set -eu
+test "$PATH" = /usr/bin:/bin:/usr/local/bin
+test -z "${OPENAI_API_KEY+x}${OPENCODE_API_KEY+x}${DATABASE_URL+x}"
+case "$*" in *fixture*|*prompt*|*key*|*--env*|*' -e '*) exit 1 ;; esac
+network= mounts=0
+for arg do
+  case "$arg" in
+    --network=*) test -z "$network"; network=$arg ;;
+    type=bind,src=*,dst=/src,readonly|type=bind,src=*,dst=/base,readonly)
+      src=${arg#type=bind,src=}
+      test -f "${src%%,*}/file"
+      mounts=$((mounts+1)) ;;
+    type=bind,*) exit 1 ;;
+  esac
+  model=$arg
+done
+test "$mounts" = 2
+IFS= read -r key
+case "$network:$model:$key" in
+  --network=doov-model-openai:openai/gpt-6.3-astra#low:fixture-a) result=openai ;;
+  --network=doov-model-go:opencode-go/deepseek-v4.1-flash:fixture-b) result=go ;;
+  *) exit 1 ;;
+esac
+case "$(cat)" in
+  'prompt
+second line') ;;
+  echo) result=$key ;;
+  fail) echo "$key" >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+printf '{"type":"text","part":{"text":"%s"}}\n{"type":"step_finish"}\n' "$result"
+`
+	dir := t.TempDir()
+	must(t, os.WriteFile(dir+"/docker", []byte(docker), 0700))
+	t.Setenv("PATH", dir+":/usr/bin:/bin:/usr/local/bin")
+	t.Setenv("OPENAI_API_KEY", "fixture-a")
+	t.Setenv("OPENCODE_API_KEY", "fixture-b")
+	t.Setenv("DATABASE_URL", "fixture-db")
+	w := work{dir: t.TempDir(), ctx: t.Context()}
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := w.git(args...)
+		must(t, err)
+		return out
+	}
+	git("init", "-q")
+	must(t, os.WriteFile(w.dir+"/file", []byte("base"), 0600))
+	git("add", "file")
+	git("commit", "-qm", "base")
+	c, err := modelConfig(openModel, goModel, both, true)
+	must(t, err)
+	job := task{Context: t.Context(), s: &Service{Config: c}}
+	job.Snapshot.Base = git("rev-parse", "HEAD")
+	for _, tc := range []struct {
+		review, coding string
+		writer         bool
+		want           string
+	}{
+		{openModel, goModel, false, "openai"},
+		{openModel, goModel, true, "go"},
+		{goModel, openModel, false, "go"},
+		{goModel, openModel, true, "openai"},
+	} {
+		job.s.Review, job.s.Coding = tc.review, tc.coding
+		got, _, err := job.infer(&w, tc.writer, "prompt\nsecond line")
+		if err != nil || got != tc.want {
+			t.Fatalf("wrong route for writer=%t: %v", tc.writer, err)
+		}
+	}
+	for _, input := range []string{"fail", "echo"} {
+		got, usage, err := job.infer(&w, false, input)
+		if got != "" || usage != nil || err == nil || strings.Contains(err.Error(), "fixture") {
+			t.Fatal("unsafe agent response or diagnostic")
+		}
+	}
+	t.Setenv("OPENCODE_API_KEY", "fixture\ninjection")
+	if _, _, err := job.infer(nil, false, "prompt"); err != badKey {
+		t.Fatal("invalid selected credential must fail before checkout")
 	}
 }
 

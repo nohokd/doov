@@ -51,20 +51,10 @@ type Config struct {
 	ReviewWorkers workerCount `yaml:"review_workers"`
 	RepairWorkers workerCount `yaml:"repair_workers"`
 	Timeout       int         `yaml:"timeout_seconds"`
-	Review        string      `yaml:"review_model"`
-	Coding        string      `yaml:"coding_model"`
+	Review        string      `yaml:"-"`
+	Coding        string      `yaml:"-"`
 	Sandbox       Sandbox
 	Repos         map[string]Policy
-}
-type Sandbox struct {
-	Image, Network string
-	KeyFile        string `yaml:"key_file"`
-}
-
-func (s Sandbox) configured() bool {
-	return digest.MatchString(s.Image) &&
-		regexp.MustCompile(`^doov-model-[a-z0-9][a-z0-9_-]*$`).MatchString(s.Network) &&
-		regexp.MustCompile(`^/etc/doov/model/[a-zA-Z0-9_-]+\.key$`).MatchString(s.KeyFile)
 }
 
 var repoName = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
@@ -76,10 +66,18 @@ func validRef(r string) bool {
 }
 func config(data []byte) (Config, error) {
 	c := Config{Workers: 2, Timeout: 600, Review: "openai/gpt-6.3-astra#low", Coding: "openai/gpt-6.3-astra#medium"}
+	// Omission keeps the defaults. An explicit YAML null must not silently
+	// select a provider, so decode through pointers to the default strings.
+	input := struct {
+		*Config `yaml:",inline"`
+		Review  *string `yaml:"review_model"`
+		Coding  *string `yaml:"coding_model"`
+	}{&c, &c.Review, &c.Coding}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
-	if err := d.Decode(&c); err != nil {
-		return c, err
+	if err := d.Decode(&input); err != nil {
+		// YAML type errors can quote a misplaced credential.
+		return c, errors.New("invalid YAML, field name or value type in config")
 	}
 	bad := errors.New("invalid config: check workers, timeout, models, sandbox and repo policies")
 	if c.ReviewWorkers == 0 {
@@ -91,17 +89,14 @@ func config(data []byte) (Config, error) {
 	if c.ReviewWorkers > c.Workers || c.RepairWorkers > c.Workers {
 		return c, errors.New("review_workers and repair_workers must each be <= workers")
 	}
-	if d.Decode(new(any)) != io.EOF || c.Timeout < 30 || c.Timeout > 1800 || len(c.Repos) == 0 {
+	if d.Decode(new(any)) != io.EOF || input.Review == nil || input.Coding == nil || c.Timeout < 30 || c.Timeout > 1800 || len(c.Repos) == 0 {
 		return c, bad
-	}
-	for _, m := range []string{c.Review, c.Coding} {
-		if !regexp.MustCompile(`^openai/[\w.-]+#[\w.-]+$`).MatchString(m) {
-			return c, bad
-		}
 	}
 	s := c.Sandbox
-	if s != (Sandbox{}) && !s.configured() {
-		return c, bad
+	for _, m := range []string{c.Review, c.Coding} {
+		if _, err := s.route(m); err != nil {
+			return c, err
+		}
 	}
 	for name, p := range c.Repos {
 		if p.Repair && (!strings.HasSuffix(p.RepairPrefix, "/") || !validRef(p.RepairPrefix+"branch") || strings.HasPrefix(p.Target, p.RepairPrefix)) {
@@ -198,6 +193,9 @@ func main() {
 	}
 	c, e := config(b)
 	if e != nil {
+		log.Fatal(e)
+	}
+	if e = c.checkModelKeys(); e != nil {
 		log.Fatal(e)
 	}
 	dashboardKey := os.Getenv("DASHBOARD_ACCESS_KEY")
