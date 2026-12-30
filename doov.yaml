@@ -2,12 +2,17 @@ workers: 3 # total across all jobs and repositories (default 2)
 review_workers: 2 # review + verify; defaults to workers
 repair_workers: 2 # repair + conflict; defaults to workers
 timeout_seconds: 600 # whole job, including sandbox and Git
+# Pick independently: openai/<model>#variant or opencode-go/<model>[#variant].
+# For DeepSeek use e.g. opencode-go/deepseek-v4.1-flash or opencode-go/deepseek-v4-pro.
 review_model: openai/gpt-6.3-astra#low
 coding_model: openai/gpt-6.3-astra#medium
 sandbox:
-  image: "" # immutable image@sha256:...; empty disables inference (fails closed)
-  network: "" # dedicated doov-model-* with operator-enforced egress ACL
-  key_file: "" # /etc/doov/model/openai.key (model-only, private, read-only bind)
+  image: "" # disabled; to enable, pin the rebuilt agent by repository@sha256:...
+  # Enable a separate egress-filtered network for each selected provider.
+  # Set the corresponding secrets in the worker environment only.
+  # providers:
+  #   openai: {network: doov-model-openai}       # OPENAI_API_KEY
+  #   opencode-go: {network: doov-model-go}      # OPENCODE_API_KEY
 repos:
   example/project:
     installation: 12345
