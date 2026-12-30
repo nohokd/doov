@@ -315,7 +315,7 @@ func TestPostgresModelExecution(t *testing.T) {
 	// Stub every Git operation. Disabled inference would normally escalate
 	// via a live check; the last read must veto publication and roll back.
 	dir := t.TempDir()
-	must(t, os.WriteFile(dir+"/git", []byte("#!/bin/sh\nexit 0\n"), 0700))
+	must(t, os.WriteFile(dir+"/git", []byte("#!/bin/sh\nif [ \"$1 $2\" = 'cat-file -t' ]; then echo commit; fi\n"), 0700))
 	t.Setenv("PATH", dir)
 	old := client
 	var executions sync.WaitGroup

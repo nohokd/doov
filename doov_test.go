@@ -205,7 +205,7 @@ func TestProtected(t *testing.T) {
 }
 
 func TestPatchGuard(t *testing.T) {
-	for _, f := range []string{"auth.go", ".github/workflows/run.yml", "AGENTS.md", "link", "ordinary.go"} {
+	for _, f := range []string{"auth.go", ".github/workflows/run.yml", "AGENTS.md", "REVIEW.md", "link", "ordinary.go"} {
 		t.Run(f, func(t *testing.T) {
 			w := work{ctx: t.Context(), dir: t.TempDir()}
 			_, e := w.git("init", "-q")
