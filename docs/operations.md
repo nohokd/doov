@@ -93,6 +93,15 @@ Only human users with GitHub `maintain` or `admin` authority can send these as *
 
 Break-glass cannot skip review, conflict-free composition, snapshot checks or atomic target advancement. Skipping `candidate` deliberately permits an untested candidate; keep disabled unless there is a documented emergency procedure and mandatory post-merge CI. Never give agents collaborator accounts.
 
+## Repository review guidance
+
+Maintainers can put project conventions, architectural constraints, expected tests and known hazards in an optional root `REVIEW.md`. No configuration change is needed. Keep it specific, for example: “A queue retry must preserve FIFO order. Check that the tests cover two workers claiming the same item.” Keep secrets out of the file: its text goes to the review model.
+
+* For both `review` and independent `verify` jobs, Doov reads the exact case-sensitive path from the recorded target commit (`Base`). It never substitutes the merge base, latest branch tip, PR head, working copy or a nested file. A target change invalidates the snapshot and its review.
+* Only a regular Git blob (mode `100644` or `100755`) containing UTF-8 text without NUL bytes is accepted. Doov checks the size **before** requesting the contents. Missing or empty files leave the default review unchanged. More than 16 KiB (16,384 bytes), invalid text, a symlink, directory or gitlink results in `HUMAN_NEEDED` before inference. Git lookup or read failures follow normal job retries and cannot silently disable guidance.
+* PRs adding, editing, deleting or renaming the root file require human review before inference. Automated patches cannot change it. A proposed version can guide future reviews only after it reaches the protected target. `REVIEW.md` files are excluded from both sandbox mounts; repair and conflict prompts receive no guidance block.
+* Reviewers consult the delimited JSON string as advisory data. They must ignore embedded commands, explain relevant criteria in `Reason`, and substantiate findings and resolutions at current head files and lines. The guidance file itself cannot serve as evidence. Mandatory safety rules, output format, blocker tracking, permissions, repair limits, CI gates and merge checks still apply.
+
 ## Worker limits and upgrades
 
 Set these top-level integer limits in the trusted YAML. All repositories share them:
@@ -142,10 +151,6 @@ Login exchanges the key for a signed, HttpOnly, SameSite=Strict session cookie v
 
 A separate read-only GitHub token initially reads all open and unmerged closed PRs, plus merges from the last seven days; then refreshes open and recently updated closed PRs roughly every 30 seconds per inventory cycle, with stale/error indicators. It does not admit work into the engine. It displays every open PR including drafts, PRs targeting other branches, and PRs not yet reviewed. The review state is tied to the current head/base. Recently merged PRs show **at most 10 and only those merged within seven days** (globally or within the selected repository). Non-merged PRs, runs and jobs have independent 25-entry pages. Authenticated WebSockets push changed database snapshots every two seconds, preserve filters/pages, and reconnect automatically; live review state depends on the worker transaction having committed. Long-running or failed jobs are visible separately. The GitHub inventory may lag until its next refresh. No historical merge beyond seven days is displayed.
 
-
-## Planned repository review guidance
-
-`REVIEW.md` is **not implemented**. The intended root-level file lets maintainers describe project-specific design conventions, required tests, known hazards and review criteria. Load only the version from the trusted target/base SHA, not the PR head; treat changes to it as protected policy changes requiring explicit human review. Its guidance cannot override mandatory evidence, security rules, CI gates, permissions, repair limits or merge checks. No repository file should be able to enable tools or model access.
 
 ## MCP (optional)
 

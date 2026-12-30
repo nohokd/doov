@@ -74,7 +74,7 @@ EOF
 
 func TestAgentTree(t *testing.T) {
 	from, to := t.TempDir(), t.TempDir()
-	for _, name := range []string{".git/hooks/pre-push", ".opencode/plugins/malicious.js", "nested/AGENTS.md", "opencode.jsonc", ".mcp.json", "file"} {
+	for _, name := range []string{".git/hooks/pre-push", ".opencode/plugins/malicious.js", "nested/AGENTS.md", "REVIEW.md", "nested/review.md", "opencode.jsonc", ".mcp.json", "file"} {
 		must(t, os.MkdirAll(filepath.Dir(from+"/"+name), 0700))
 		must(t, os.WriteFile(from+"/"+name, []byte("data"), 0700))
 	}
