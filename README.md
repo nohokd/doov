@@ -2,7 +2,7 @@
   <img src="docs/mascot.png" alt="Doov, the knight crocodile" width="240" />
 </p>
 
-# Doov
+# D00V
 
 AI-powered GitHub PR reviews, repairs and merge queues. Self-hosted, multi-repository, Go + PostgreSQL.
 
