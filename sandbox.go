@@ -26,7 +26,7 @@ func copyTree(from, to string) error {
 			return e
 		}
 		switch strings.ToLower(d.Name()) {
-		case ".git", ".opencode", "opencode.json", "opencode.jsonc", "agents.md", "claude.md", ".claude", ".agents", ".mcp.json", "mcp.json", ".husky":
+		case ".git", ".opencode", "opencode.json", "opencode.jsonc", "agents.md", "claude.md", "review.md", ".claude", ".agents", ".mcp.json", "mcp.json", ".husky":
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

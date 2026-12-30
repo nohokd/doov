@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type work struct {
@@ -44,7 +46,7 @@ func (w *work) git(args ...string) (string, error) { return w.input("", args...)
 func (w *work) input(in string, args ...string) (string, error) {
 	cmd := exec.CommandContext(w.ctx, "git", args...)
 	cmd.Dir = w.dir
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Doov", "GIT_AUTHOR_EMAIL=doov@users.noreply.github.com", "GIT_COMMITTER_NAME=Doov", "GIT_COMMITTER_EMAIL=doov@users.noreply.github.com"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Doov", "GIT_AUTHOR_EMAIL=doov@users.noreply.github.com", "GIT_COMMITTER_NAME=Doov", "GIT_COMMITTER_EMAIL=doov@users.noreply.github.com"}
 	if (args[0] == "fetch" || args[0] == "push" || args[0] == "ls-remote") && w.token != "" {
 		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + w.token))
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth)
@@ -55,6 +57,58 @@ func (w *work) input(in string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w", args[0], e)
 	}
 	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+const maxReviewBytes = 16 << 10
+
+var invalidGuidance = fmt.Errorf("Base REVIEW.md must be a regular UTF-8 text file of at most %d bytes", maxReviewBytes)
+
+// Only an empty, successful tree lookup means the optional file is absent.
+// Inspect mode and size before requesting any blob contents from Git.
+func (w *work) reviewGuidance(base string) (string, error) {
+	if !sha.MatchString(base) {
+		return "", errors.New("invalid review base SHA")
+	}
+	kind, e := w.git("cat-file", "-t", base)
+	if e != nil {
+		return "", e
+	}
+	if kind != "commit" {
+		return "", errors.New("review base is not a commit")
+	}
+	entry, e := w.git("ls-tree", "--full-tree", "-lz", base, "--", "REVIEW.md")
+	if e != nil || entry == "" {
+		return "", e
+	}
+	meta, path, _ := strings.Cut(entry, "\t")
+	fields := strings.Fields(meta)
+	if path != "REVIEW.md\x00" || len(fields) != 4 || !sha.MatchString(fields[2]) {
+		return "", errors.New("invalid Git tree entry for REVIEW.md")
+	}
+	if (fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
+		return "", invalidGuidance
+	}
+	size, e := strconv.ParseUint(fields[3], 10, 64)
+	if e != nil {
+		return "", errors.New("could not determine Git blob size for REVIEW.md")
+	}
+	if size > maxReviewBytes {
+		return "", invalidGuidance
+	}
+	// --batch appends its own newline (removed by input), preserving the
+	// exact blob bytes, and reports the object's actual type and size.
+	out, e := w.input(fields[2]+"\n", "cat-file", "--batch")
+	if e != nil {
+		return "", e
+	}
+	header, text, ok := strings.Cut(out, "\n")
+	if !ok || header != fields[2]+" blob "+fields[3] || uint64(len(text)) != size {
+		return "", errors.New("unexpected Git blob response for REVIEW.md")
+	}
+	if !utf8.ValidString(text) || strings.ContainsRune(text, '\x00') {
+		return "", invalidGuidance
+	}
+	return text, nil
 }
 
 // Git supplies the advertised old tip to pre-push and uses the same oid in
@@ -82,7 +136,7 @@ test "$remote_oid" = "` + old + `" && test "$local_oid" = "` + next + `"
 	return os.WriteFile(filepath.Join(w.dir, ".git/hooks/pre-push"), []byte(hook), 0700)
 }
 
-var protected = regexp.MustCompile(`(?i)(auth|permission|secur|secret|credential|password|token|migrat|\.github(/|$)|\.gitlab|\.circleci|jenkinsfile|config|(^|/)(ci|policy|iam|infra|deploy|agents\.md|claude\.md|\.husky|\.mcp|\.agents|\.claude)([./_-]|$)|\.env|\.pem$|\.key$|dockerfile|\.gitattributes|\.gitmodules|opencode|doov\.ya?ml)`)
+var protected = regexp.MustCompile(`(?i)(^review\.md(/|$)|auth|permission|secur|secret|credential|password|token|migrat|\.github(/|$)|\.gitlab|\.circleci|jenkinsfile|config|(^|/)(ci|policy|iam|infra|deploy|agents\.md|claude\.md|\.husky|\.mcp|\.agents|\.claude)([./_-]|$)|\.env|\.pem$|\.key$|dockerfile|\.gitattributes|\.gitmodules|opencode|doov\.ya?ml)`)
 
 // Every first-parent step must be exactly the merge built for that member.
 func (w *work) verifyBatch(c Candidate) error {

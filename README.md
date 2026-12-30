@@ -127,7 +127,12 @@ Open PRs as drafts, then mark them ready. Doov reviews every new head. Maintaine
 
 Use the exact full head SHA. See [commands and safety rules](docs/operations.md#review-and-commands).
 
-## Known limitations / roadmap
+### Repository review guidance (optional)
 
-- **Planned `REVIEW.md`:** allow each repository to define its review guidance (coding conventions, tests, architectural rules, project-specific risks). It should be read from the trusted target/base commit, never changed by a PR to influence its own review, and must not bypass Doov's mandatory safety rules. Not implemented yet.
+Add `REVIEW.md` at the repository root on the protected target branch to describe project conventions, expected tests and risks. Use a regular UTF-8 text file up to 16 KiB. For example: “Payment retries must reuse the original idempotency key. Check the timeout and duplicate-delivery tests.”
+
+Reviewers and independent verifiers consult the version at the exact target commit for each review. Changes to the file require human review and take effect only once on the target. Guidance is advisory; Doov's safety and evidence requirements always apply. See [repository review guidance](docs/operations.md#repository-review-guidance) for limits and failure handling.
+
+## Known limitations
+
 - GitHub, Docker and live deployment must be validated on a disposable installation. [Operations reference](docs/operations.md) explains remaining operational limits and security requirements.
