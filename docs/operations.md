@@ -33,6 +33,8 @@ Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-s
 | `DASHBOARD_ACCESS_KEY` | Optional shared dashboard login; at least 32 bytes. Empty disables the dashboard. |
 | `MCP_ACCESS_KEY` | Optional separate MCP bearer key; at least 32 bytes, no whitespace. Empty disables MCP. |
 | `WEBHOOK_SECRET` | Random shared secret, at least 16 bytes; use 32+ random bytes. |
+| `OPENAI_API_KEY` | Worker runtime secret for direct OpenAI when selected. |
+| `OPENCODE_API_KEY` | Worker runtime secret for OpenCode Go, including DeepSeek through Go. |
 | `POSTGRES_PASSWORD`, `DOOV_CONFIG` | Compose local URL-safe password and optional host policy path. |
 | `DOOV_TEST_DATABASE_URL` | Opt-in integration tests only. |
 
@@ -50,21 +52,39 @@ Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL. Use JSON we
 
 ## Model boundary
 
-Inference is off until all three sandbox fields are set. This implementation uses the OpenAI provider directly with **operator-enforced egress filtering**. The example Compose service cannot launch agents. Use a dedicated non-root service account with Git, Docker CLI and a local Linux/amd64 daemon on an isolated worker. Docker control is highly privileged. The daemon must see scratch directories and the key file at the same absolute paths and preserve numeric UID/GID for the binds.
+`review_model` covers review and verification; `coding_model` covers repair and conflict resolution. Choose each independently in the trusted policy. Defaults are `openai/gpt-6.3-astra#low` and `openai/gpt-6.3-astra#medium`, respectively. Only these routes are supported:
 
-1. Build from this trusted source, outside any PR checkout: `docker build --platform linux/amd64 -f Dockerfile.agent -t doov-agent:2.6.4 .`. Build infrastructure needs Debian, Node base images, apt and npm access. The build pins `@opencode/cli-linux-x64@2.6.4` and verifies the binary SHA-256. Distribute through your trusted image pipeline and preload the exact **repository manifest digest** on the daemon (`docker image inspect --format '{{json .RepoDigests}}' doov-agent:2.6.4`; a local tag alone may have no RepoDigest). Doov uses `--pull=never`.
-2. Provision a dedicated OpenAI project service key from a secret manager. Restrict it to creation of model responses (`POST /v1/responses`), the selected models and a small quota; disable other endpoints, tools, storage and administrative access as permitted by the provider. Verify access to both configured variants with that key. Do not reuse personal OAuth state or a general key. Deliver just the raw key, with optional final newline, as a regular file `/etc/doov/model/openai.key`, mode `0400`, owned by the worker UID, under root-controlled directories. Rotate by replacing the file between jobs. The entrypoint reads a read-only bind and exports `OPENAI_API_KEY` inside the disposable container. Treat that key as accessible to the runtime. Never bake secrets into images, pass credentials in argv, mount host homes, or share GitHub, database, Docker or SSH credentials.
-3. Provision a dedicated Docker network such as `doov-model-prod` with an **external, default-deny egress policy**. Allow only provider HTTPS (`api.openai.com:443`, verified destination and TLS hostname) and narrowly filtered DNS for that name. Enforce this on the worker/egress firewall including IPv6, Docker DNS forwarding, host input, forwarding and peer isolation. Deny metadata, LAN, host services, other containers, arbitrary DNS, direct IP and alternate proxy routes. Test both allowed and forbidden traffic from an identically confined probe before enabling inference. A named Docker bridge alone permits general traffic; Doov checks the name prefix only and cannot verify these rules. If provider permissions cannot restrict credentials sufficiently, require a model-only filtering proxy with equivalent enforcement before use. No proxy, network ACLs, provider entitlement or credentials are bundled.
-4. Set the trusted policy (replace the placeholder with the actual preloaded digest). Keep `live: false` during synthetic testing:
+| Model syntax | Worker secret | Only allowed HTTPS destination |
+| --- | --- | --- |
+| `openai/<model>#variant` (variant required) | `OPENAI_API_KEY` | `api.openai.com:443` |
+| `opencode-go/<model>[#variant]` | `OPENCODE_API_KEY` | `opencode.ai:443` |
+
+For example, to review with OpenAI and repair with DeepSeek through OpenCode Go:
 
 ```yaml
+review_model: openai/gpt-6.3-astra#low
+coding_model: opencode-go/deepseek-v4-pro
 sandbox:
   image: registry.example/doov-agent@sha256:<64 lowercase hex>
-  network: doov-model-prod
-  key_file: /etc/doov/model/openai.key
+  providers:
+    openai: {network: doov-model-openai}
+    opencode-go: {network: doov-model-go}
 ```
 
-`agent.sh` puts stdin into private `task.txt` in a fresh tmpfs directory, sets that directory as HOME and cwd, disables project config and Claude discovery, and calls:
+For Go alone, set both models to Go IDs (e.g. `review_model: opencode-go/deepseek-v4.1-flash`), keep only `opencode-go` under `providers` and supply only `OPENCODE_API_KEY`. Direct `deepseek/…` models and `DEEPSEEK_API_KEY` are rejected. Model and variant names start with an ASCII letter or digit and may also contain `_`, `-` and `.`. Check availability, entitlement, data retention and billing with the selected provider. Validation checks syntax and local credentials without calling a provider. There is no automatic fallback.
+
+Leave `sandbox` empty or omitted for advisory use without inference. Any `live: true` repository requires an enabled sandbox. Once enabled, configure both selected models even in advisory mode. The example Compose service cannot launch agents. Use a dedicated non-root account with Git, Docker CLI and a local Linux/amd64 daemon on an isolated worker. Docker control is highly privileged. The daemon must see scratch directories at the same absolute paths and preserve numeric UID/GID for the binds.
+
+1. **Drain and stop all old workers before upgrading.** The agent stdin protocol changed, including for legacy configurations. Rebuild from trusted source outside any PR checkout: `docker build --platform linux/amd64 -f Dockerfile.agent -t doov-agent:2.6.4-stdin .`. The build needs Debian and Node images, apt and npm; it pins `@opencode/cli-linux-x64@2.6.4` and verifies the binary SHA-256. Distribute via your trusted image pipeline, preload on every daemon and replace the placeholder above with the **new repository manifest digest** (`docker image inspect --format '{{json .RepoDigests}}' doov-agent:2.6.4-stdin`; a local tag alone may have no RepoDigest). Both providers use this image with `--pull=never`. Never mix old and new workers or entrypoints.
+2. Create a distinct Docker network per provider matching `^doov-model-[a-z0-9][a-z0-9_-]*$`. Enforce **external, default-deny egress** on each network. Allow only the corresponding HTTPS destination above (verify destination and TLS hostname) and narrowly filtered DNS for that name. Block the other provider, direct DeepSeek, arbitrary DNS, direct IP, metadata, LAN, host services, other containers and alternate proxies. Cover IPv6, Docker DNS forwarding, host input, forwarding and peer isolation. Test allowed and forbidden traffic from an identically confined probe. Doov validates names and rejects shared networks; a Docker bridge alone provides no such ACL.
+3. Provision dedicated model-only keys with small quotas. Restrict access to the selected models and inference endpoints (OpenAI: `POST /v1/responses`) and disable administrative access, storage and tools where possible. Require a filtering proxy with equivalent enforcement if provider permissions are insufficient. Set the selected secrets in the worker's runtime environment as single lines of printable ASCII without whitespace (1–16384 bytes). Never put keys in policy, build arguments, images, shell commands or logs. Use a secret manager and limit access to worker environment and deployment metadata. Rotate by replacing the secrets and restarting workers.
+4. Run `go run . -validate -config local.yaml` with the worker environment. Validation and startup reject missing or malformed selected keys. Each invocation checks its own key again. Test with synthetic data and `live: false` before enabling writes.
+
+**Coolify:** On the isolated Doov worker resource, open **Environment Variables** and add `OPENAI_API_KEY` and/or `OPENCODE_API_KEY` as secret runtime variables. Disable build-time and preview exposure. For a custom Compose worker, pass through the selected names under that service's `environment` only. Save and redeploy after setting or rotating values. Keep the trusted policy in a read-only mount. The bundled advisory Compose profile lacks Docker control and model networks; adding variables alone cannot enable inference.
+
+**Legacy OpenAI only:** With both models on OpenAI, the existing `sandbox.image`, `sandbox.network` and `sandbox.key_file: /etc/doov/model/openai.key` layout remains supported with the rebuilt image. Omit `providers` and unset `OPENAI_API_KEY`. The worker reads the explicitly configured regular file (private mode `0400`, worker-owned under root-controlled directories, basename matching `[a-zA-Z0-9_-]+\.key`, optional single final LF). Replace the file between jobs to rotate. No symlinks, group/other permissions, implicit file lookup, mixing with provider settings or fallback from an invalid credential. To migrate, replace both legacy fields with `providers.openai.network` and set the runtime variable.
+
+**Handoff:** The worker sends the selected key as the first line of a pipe to Docker stdin, then the prompt. The agent container receives no secret in arguments, Docker environment metadata or mounts. Docker logging is disabled. `agent.sh` consumes the first line separately, writes only the prompt to private `task.txt` on tmpfs, and exports only the matching credential for OpenCode. Treat the worker, daemon and CLI runtime as trusted with that secret. Never mount host homes or pass GitHub, database, Docker or SSH credentials to the agent. The script sets the fresh directory as HOME and cwd, disables project config and Claude discovery, and calls, for example:
 
 ```sh
 opencode --standalone run --model 'openai/gpt-6.3-astra#low' --archived --format json --file task.txt 'Read task.txt and return only the requested JSON.'
@@ -72,7 +92,7 @@ opencode --standalone run --model 'openai/gpt-6.3-astra#low' --archived --format
 
 The separate `/src` and `/base` mounts contain read-only regular files with symlinks, Git metadata, agent instructions, project OpenCode config/plugins and common MCP files removed at every level. No repository directory is an ancestor of cwd. The CLI permission rules restrict tools to reading; the agent proposes a patch and tests, and the service applies only validated patches in another checkout. Treat all file contents, diffs, history and responses as untrusted. `docker run` drops capabilities, sets no-new-privileges, limits CPU/RAM/PIDs and uses a read-only root. Add host quotas and hardened isolation for hostile projects. Missing prerequisites, root execution, CLI errors, missing final `step_finish` or invalid review JSON cannot approve a PR.
 
-`review_model` defaults to `openai/gpt-6.3-astra#low`, `coding_model` to `openai/gpt-6.3-astra#medium`. Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
+Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
 
 ## Review and commands
 
@@ -139,7 +159,7 @@ Before advancing, Doov refetches the candidate, verifies membership ancestry, re
 
 **Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access.
 
-The entrypoint test substitutes a local CLI fixture and verifies arguments, stdin handling and NDJSON. The Docker build, restricted network, real provider/key access, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
+Local Docker and CLI stand-ins exercise mixed routing, arguments, credentials, stdin separation and NDJSON with synthetic keys. The Docker build, restricted network, real provider access, billing, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
 
 
 
