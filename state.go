@@ -202,7 +202,11 @@ func (t *task) command(a PR) error {
 	default:
 		return fmt.Errorf("unknown command")
 	}
-	_, e = t.record(a.Snapshot, "maintainer", c)
+	// A new review check (including after draft/retry) revokes acceptance.
+	_, e = t.record(a.Snapshot, "maintainer", struct {
+		Command
+		CheckID int64
+	}{c, a.Check})
 	return e
 }
 func (t *task) clear(n int) error {

@@ -20,20 +20,82 @@ type work struct {
 	dir, remote, token string
 }
 
-func (t *task) checkout(s Snapshot) (*work, error) {
+func (t *task) newWork() (*work, error) {
+	remote, token := "https://github.com/"+t.Repo+".git", t.gh.token
+	if t.s != nil && t.s.testRemote != nil {
+		remote, token = t.s.testRemote(t.Repo), ""
+		if !filepath.IsAbs(remote) {
+			return nil, errors.New("expected local test remote")
+		}
+	}
 	dir, e := os.MkdirTemp("", "doov-")
 	if e != nil {
 		return nil, e
 	}
-	w := &work{t.Context, dir, "https://github.com/" + t.Repo + ".git", t.gh.token}
-	if _, e = w.git("init", "-q"); e == nil {
-		_, e = w.git("fetch", "--no-tags", w.remote, "refs/heads/"+s.Target, fmt.Sprintf("refs/pull/%d/head", s.Num))
+	w := &work{t.Context, dir, remote, token}
+	if _, e = w.git("init", "-q"); e != nil {
+		w.close()
+		return nil, e
 	}
-	if e == nil {
+	return w, nil
+}
+
+var missingRef = fmt.Errorf("%w: missing Git ref", stale)
+var unrelatedHistory = errors.New("unrelated target and PR histories")
+
+// Each job has its own repository. Fetch the pair together, even for later
+// batch members. An old SHA can still be reachable from either updated tip.
+func (w *work) fetchSnapshot(s Snapshot) error {
+	if s.Num <= 0 || !validRef(s.Target) || !sha.MatchString(s.Base) || !sha.MatchString(s.Head) {
+		return errors.New("invalid Git snapshot")
+	}
+	base, head := "refs/heads/"+s.Target, fmt.Sprintf("refs/pull/%d/head", s.Num)
+	local := fmt.Sprintf("refs/doov/%d/", s.Num)
+	if _, e := w.git("fetch", "--atomic", "--no-tags", "--no-write-fetch-head", w.remote,
+		"+"+base+":"+local+"base", "+"+head+":"+local+"head"); e != nil {
+		// A failed fetch alone doesn't distinguish disappearance from a
+		// transport error. Never interpret localized Git diagnostics.
+		refs, err := w.git("ls-remote", "--refs", w.remote, base, head)
+		if err == nil {
+			found := map[string]string{}
+			for line := range strings.SplitSeq(refs, "\n") {
+				oid, ref, _ := strings.Cut(line, "\t")
+				found[ref] = oid
+			}
+			if found[base] == "" || found[head] == "" {
+				return missingRef
+			}
+			if found[base] != s.Base || found[head] != s.Head {
+				return stale
+			}
+		}
+		return e
+	}
+	for ref, want := range map[string]string{"base": s.Base, "head": s.Head} {
+		// A tag that peels to the right commit still isn't the expected ref.
+		got, e := w.git("rev-parse", local+ref, local+ref+"^{commit}")
+		if e != nil {
+			return e
+		}
+		if got != want+"\n"+want {
+			return fmt.Errorf("%w: fetched %s differs", stale, ref)
+		}
+	}
+	_, e := w.git("merge-base", s.Base, s.Head)
+	var exit *exec.ExitError
+	if errors.As(e, &exit) && exit.ExitCode() == 1 {
+		return unrelatedHistory
+	}
+	return e
+}
+
+func (t *task) checkout(s Snapshot) (*work, error) {
+	w, e := t.newWork()
+	if e != nil {
+		return nil, e
+	}
+	if e = w.fetchSnapshot(s); e == nil {
 		_, e = w.git("checkout", "-q", "--detach", s.Head)
-	}
-	if e == nil {
-		_, e = w.git("merge-base", s.Base, s.Head)
 	}
 	if e != nil {
 		w.close()
@@ -161,17 +223,60 @@ func (w *work) verifyBatch(c Candidate) error {
 	return nil
 }
 
-func (w *work) risk(s Snapshot) (string, error) {
-	names, e := w.git("diff", "--no-renames", "--name-only", "-z", s.Base+"..."+s.Head)
+// Disabling rename detection exposes both the deleted and added paths.
+func (w *work) protectedPaths(revs ...string) ([]string, error) {
+	args := []string{"diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"}
+	args = append(args, revs...)
+	names, e := w.git(append(args, "--")...)
 	if e != nil {
-		return "", e
+		return nil, e
 	}
-	for _, name := range strings.Split(names, "\x00") {
+	var paths []string
+	for name := range strings.SplitSeq(names, "\x00") {
 		if protected.MatchString(name) {
-			return name, nil
+			paths = append(paths, name)
 		}
 	}
-	return "", nil
+	return paths, nil
+}
+
+func (w *work) risk(s Snapshot) (string, error) {
+	paths, e := w.protectedPaths(s.Base + "..." + s.Head)
+	if e != nil || len(paths) == 0 {
+		return "", e
+	}
+	return paths[0], nil
+}
+
+// A head approval can cover only the protected paths visible on that PR,
+// with exactly the approved tree entries (including modes and deletions).
+// A previous member or the target can redirect an edit via rename.
+func (w *work) integrationRisk(s Snapshot, tip string) (path string, composed bool, err error) {
+	changed, err := w.protectedPaths(tip+"^1", tip)
+	if err != nil || len(changed) == 0 {
+		return "", false, err
+	}
+	direct, err := w.protectedPaths(s.Base + "..." + s.Head)
+	if err != nil {
+		return "", false, err
+	}
+	different, err := w.protectedPaths(s.Head, tip)
+	if err != nil {
+		return "", false, err
+	}
+	covered := make(map[string]bool, len(direct))
+	for _, name := range direct {
+		covered[name] = true
+	}
+	for _, name := range different {
+		delete(covered, name)
+	}
+	for _, name := range changed {
+		if !covered[name] {
+			return name, true, nil
+		}
+	}
+	return changed[0], false, nil
 }
 func (w *work) merge(other string) (bool, error) {
 	if _, e := w.git("merge", "--no-commit", "--no-ff", other); e != nil {
