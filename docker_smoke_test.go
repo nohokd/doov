@@ -21,6 +21,14 @@ func TestDockerAgent(t *testing.T) {
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
+	checkResources := func(workers int) {
+		m := d.resources(ctx)
+		if m.AppBytes == nil || *m.AppBytes == 0 || m.BrokerBytes == nil || *m.BrokerBytes == 0 ||
+			m.RunningWorkers == nil || *m.RunningWorkers != workers || m.WorkerBytes == nil || (*m.WorkerBytes == 0) != (workers == 0) {
+			t.Errorf("expected app, broker and %d running worker(s) with Docker memory stats", workers)
+		}
+	}
+	checkResources(0)
 	dir, err := os.MkdirTemp(d.root, "run-")
 	must(t, err)
 	defer os.RemoveAll(dir)
@@ -37,6 +45,7 @@ func TestDockerAgent(t *testing.T) {
 			t.Error("expected exactly one agent")
 			return
 		}
+		checkResources(1)
 		info, err := dockerAdmin("container", "inspect", "--format", "{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.Mounts}}", id)
 		if err != nil || info != d.image+" none true 3" {
 			t.Error("wrong agent isolation")
@@ -64,6 +73,7 @@ func TestDockerAgent(t *testing.T) {
 	defer job.Close()
 	out, err := d.launch(ctx, dir, job.Path, model, "Synthetic task only.", &failed)
 	must(t, err)
+	checkResources(0)
 	text, _, err := events(out)
 	if err != nil || !seen.Load() || failed.Load() || text != "fixture-ok" || strings.Contains(string(out), "synthetic-") {
 		t.Fatal("agent did not complete isolated inference")

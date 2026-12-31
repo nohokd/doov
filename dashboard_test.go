@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,13 +36,59 @@ func TestDashboardDockerBuildContext(t *testing.T) {
 	// Require exact exceptions so secrets and unrelated files stay excluded.
 	want := []string{
 		"!*.go", "!go.mod", "!go.sum", "!doov.yaml", "!schema.sql", "!agent.sh",
-		"!dashboard.html", "!dashboard.js", "!dashboard.css", "!cmd/relay/main.go",
+		"!dashboard.html", "!dashboard.js", "!dashboard.css", "!docs/mascot.png", "!cmd/relay/main.go",
 	}
 	got := rules[1:]
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf(".dockerignore exceptions = %v, want %v", got, want)
+	}
+	dockerfile, err := os.ReadFile("Dockerfile")
+	must(t, err)
+	build, _, ok := strings.Cut(string(dockerfile), "RUN CGO_ENABLED=0 go build")
+	if !ok || !strings.Contains(build, "\nCOPY docs/mascot.png ./docs/\n") {
+		t.Error("Docker build stage must preserve docs/mascot.png for go:embed")
+	}
+}
+
+func TestDashboardMascot(t *testing.T) {
+	d, err := newDashboard(&Service{}, strings.Repeat("k", 32))
+	must(t, err)
+	mux := http.NewServeMux()
+	d.register(mux)
+	const path = "/dashboard/mascot.png"
+	image, err := os.ReadFile("docs/mascot.png")
+	must(t, err)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+	if w.Code != 200 || w.Header().Get("Content-Type") != "image/png" ||
+		http.DetectContentType(w.Body.Bytes()) != "image/png" || !bytes.Equal(w.Body.Bytes(), image) {
+		t.Fatal("public image must serve the original README PNG")
+	}
+	if w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Error("missing dashboard image headers")
+	}
+	for _, other := range []string{"/docs/mascot.png", "/dashboard/docs/mascot.png", "/dashboard/README.md"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", other, nil))
+		if w.Code != 404 {
+			t.Errorf("unexpected asset route %s: %d", other, w.Code)
+		}
+	}
+}
+
+func checkDashboardPage(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if !strings.Contains(w.Body.String(), `<img src="/dashboard/mascot.png"`) {
+		t.Error("missing same-origin mascot")
+	}
+	const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ws: wss:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	if got := w.Header().Get("Content-Security-Policy"); got != csp {
+		t.Errorf("unexpected dashboard CSP: %q", got)
+	}
+	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want same-origin", got)
 	}
 }
 
@@ -75,9 +123,7 @@ func TestDashboardAuth(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Dashboard access key") {
 		t.Fatal("login page")
 	}
-	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
-		t.Errorf("login page Referrer-Policy = %q, want same-origin", got)
-	}
+	checkDashboardPage(t, w)
 	badOrigins := []string{"null", "", "https://evil.example"}
 	for _, origin := range badOrigins {
 		if w := req("POST", "/dashboard/login", "key="+key, origin, nil); w.Code != 403 || len(w.Result().Cookies()) != 0 {
@@ -98,9 +144,7 @@ func TestDashboardAuth(t *testing.T) {
 	if w = req("GET", "/dashboard", "", "", c); w.Code != 200 || !strings.Contains(w.Body.String(), "Pull request control room") {
 		t.Fatal("authorized page")
 	}
-	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
-		t.Errorf("authenticated page Referrer-Policy = %q, want same-origin", got)
-	}
+	checkDashboardPage(t, w)
 	if w = req("GET", "/dashboard/ws", "", "https://evil.example", c); w.Code != 403 {
 		t.Fatal("cross-origin websocket", w.Code)
 	}
@@ -162,6 +206,14 @@ with sync_playwright() as p:
     page.goto(origin + "/dashboard")
     page.fill("#key", key)
     for action in ("login", "logout"):
+        page.wait_for_selector(f'form[action="/dashboard/{action}"] button')
+        page.wait_for_load_state()
+        image = page.locator('img[src="/dashboard/mascot.png"]')
+        assert image.evaluate("img => img.naturalWidth > 0")
+        for width in (1440, 360):
+            page.set_viewport_size({"width": width, "height": 800})
+            assert image.is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         with page.expect_response(origin + "/dashboard/" + action) as post:
             page.click(f'form[action="/dashboard/{action}"] button')
         response = post.value
@@ -308,6 +360,22 @@ func TestDashboardPostgres(t *testing.T) {
 	if len(b.Merged) != 1 || b.Merged[0].Num != 30 {
 		t.Fatal("seven-day cutoff")
 	}
+	if b.Resources != (dashboardResources{}) {
+		t.Fatal("direct mode should have no resource metrics")
+	}
+	var probes atomic.Int32
+	rc := resourceClient(t, s.Config, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "/resources" || r.Method != "GET" || r.Header.Get("Doov-Policy") != s.runnerPolicy() {
+			t.Error("unexpected broker request")
+			w.WriteHeader(400)
+			return
+		}
+		probes.Add(1)
+		w.Header().Set("Doov-Policy", s.runnerPolicy())
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"RunningWorkers":1,"AppBytes":500,"BrokerBytes":300,"WorkerBytes":700}`)
+	}))
+	s.runnerClient = &rc
 	mux := http.NewServeMux()
 	d.register(mux)
 	server := httptest.NewServer(mux)
@@ -321,11 +389,22 @@ func TestDashboardPostgres(t *testing.T) {
 	c, _, e := websocket.DefaultDialer.Dial(dest, headers)
 	must(t, e)
 	defer c.Close()
-	must(t, c.SetReadDeadline(time.Now().Add(8*time.Second)))
+	must(t, c.SetReadDeadline(time.Now().Add(10*time.Second)))
 	var initial dashboardData
 	must(t, c.ReadJSON(&initial))
-	if initial.PRs[0].Status != "candidate CI" || initial.Merged24h != 1 || initial.Queue.Due != 21 {
+	if initial.PRs[0].Status != "candidate CI" || initial.Merged24h != 1 || initial.Queue.Due != 21 || !initial.Resources.Pending {
 		t.Fatal("initial websocket")
+	}
+	var sampled dashboardData
+	must(t, c.ReadJSON(&sampled))
+	if sampled.Queue.Active != 3 || sampled.Resources.RunningWorkers == nil || *sampled.Resources.RunningWorkers != 1 {
+		t.Fatal("resource-only update must distinguish containers from claims")
+	}
+	b, e = d.load(ctx, dashboardQuery{Repo: "example/other", PRPage: 1, RunPage: 1, JobPage: 1})
+	must(t, e)
+	if b.Queue.Active != 0 || b.Resources.RunningWorkers == nil || *b.Resources.RunningWorkers != 1 ||
+		b.Resources.WorkerBytes == nil || *b.Resources.WorkerBytes != 700 || probes.Load() != 1 {
+		t.Fatal("repository filter changed instance resources or triggered another probe")
 	}
 	_, e = db.Exec(ctx, `update prs set status='HUMAN_NEEDED' where repo=$1 and num=1`, repo)
 	must(t, e)

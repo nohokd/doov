@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +35,8 @@ var (
 type jobDocker struct {
 	root, volume, image string
 	chown               func(string, int, int) error
+	project, brokerID   string
+	engine              http.RoundTripper
 }
 
 // All calls use the local socket and a clean environment, including cleanup.
@@ -88,7 +91,7 @@ func inspectRunner(host, control, image string) (*jobDocker, error) {
 	if err != nil || json.Unmarshal([]byte(raw), &mounts) != nil {
 		return nil, runnerFailure
 	}
-	d := &jobDocker{root: "/jobs", chown: os.Chown}
+	d := &jobDocker{root: "/jobs", chown: os.Chown, project: project, brokerID: id, engine: localEngine()}
 	var shared string
 	for _, m := range mounts {
 		if m.Destination != control && m.Destination != d.root {

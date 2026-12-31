@@ -34,16 +34,20 @@ var dashboardJS string
 //go:embed dashboard.css
 var dashboardCSS string
 
+//go:embed docs/mascot.png
+var dashboardMascot []byte
+
 const dashboardPageSize = 25
 const dashboardSession = 12 * time.Hour
 const dashboardCookie = "doov_dashboard"
 
 type dashboard struct {
-	s        *Service
-	key      [32]byte
-	slots    chan struct{}
-	mu       sync.Mutex
-	attempts map[string]loginAttempts
+	s         *Service
+	key       [32]byte
+	slots     chan struct{}
+	mu        sync.Mutex
+	attempts  map[string]loginAttempts
+	resources resourceCache
 }
 type loginAttempts struct {
 	count int
@@ -73,13 +77,18 @@ func (d *dashboard) register(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		fmt.Fprint(w, dashboardJS)
 	})
+	mux.HandleFunc("GET /dashboard/mascot.png", func(w http.ResponseWriter, r *http.Request) {
+		dashboardHeaders(w)
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(dashboardMascot)
+	})
 }
 func dashboardHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ws: wss:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 }
 func sameOrigin(r *http.Request) bool {
 	u, e := url.Parse(r.Header.Get("Origin"))
@@ -154,7 +163,38 @@ func (d *dashboard) allowAttempt(r *http.Request) bool {
 	return true
 }
 
-const loginPage = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Doov · Sign in</title><link rel="stylesheet" href="/dashboard/ui.css"><main class="login"><div class="brand"><span class="logo">D</span> DOOV</div><h1>Enter the moat.</h1><p>Access your private review and merge dashboard.</p><form method="post" action="/dashboard/login"><label for="key">Dashboard access key</label><input id="key" name="key" type="password" autocomplete="current-password" required autofocus><button>Sign in</button></form></main></html>`
+const loginPage = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Doov · Sign in</title>
+  <link rel="stylesheet" href="/dashboard/ui.css">
+</head>
+<body class="sign-in">
+  <main class="login">
+    <div class="crest">
+      <img src="/dashboard/mascot.png" alt="Doov, the knight crocodile" width="1254" height="1254">
+    </div>
+    <div class="login-content">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 2h6v5h5V2h6v5h5V2h6v16l-4 7-10 6-10-6-4-7zm8 11v5l2 3 4 2.5 4-2.5 2-3v-5z" fill-rule="evenodd"/></svg>
+        DOOV
+      </div>
+      <h1>Control room</h1>
+      <p>Sign in to monitor pull requests, reviews and merges.</p>
+      <form method="post" action="/dashboard/login">
+        <label for="key">Dashboard access key</label>
+        <div class="field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-4 4 3 3m-6 0 2 2"/></svg>
+          <input id="key" name="key" type="password" autocomplete="current-password" placeholder="Enter your access key" required autofocus>
+        </div>
+        <button>Sign in <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>`
 
 func (d *dashboard) login(w http.ResponseWriter, r *http.Request) {
 	dashboardHeaders(w)
@@ -360,11 +400,60 @@ type dashboardData struct {
 	PRCount, RunCount, JobCount int
 	Merged24h                   int
 	Queue                       dashboardQueue
+	Resources                   dashboardResources
 }
 type dashboardQueue struct {
 	Due, Delayed, Active, Reviews, Repairs int
 	OldestDue                              *time.Time
 	Workers, ReviewWorkers, RepairWorkers  workerCount
+}
+
+type dashboardResources struct {
+	resourceSample
+	SampledAt      *time.Time
+	Pending, Stale bool
+}
+
+type resourceCache struct {
+	mu       sync.Mutex
+	next     time.Time
+	fetching bool
+	view     dashboardResources
+}
+
+// Only authenticated dashboard reads drive sampling. Return immediately, even
+// on a cold cache; the next WebSocket snapshot will include the result.
+func (c *resourceCache) snapshot(fetch func(context.Context) resourceSample) dashboardResources {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if at := c.view.SampledAt; at != nil {
+		if now.Sub(*at) >= time.Minute {
+			c.view = dashboardResources{}
+		} else if now.Sub(*at) >= 18*time.Second {
+			c.view.Stale = true
+		}
+	}
+	if !c.fetching && !now.Before(c.next) {
+		c.fetching = true
+		c.view.Pending = c.next.IsZero()
+		c.next = now.Add(12 * time.Second)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			sample := fetch(ctx)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.fetching = false
+			if sample == (resourceSample{}) || ctx.Err() != nil {
+				c.view.Pending = false
+				c.view.Stale = c.view.SampledAt != nil
+				return
+			}
+			c.view = dashboardResources{resourceSample: sample, SampledAt: &now}
+		}()
+	}
+	return c.view
 }
 
 func (d *dashboard) load(ctx context.Context, q dashboardQuery) (dashboardData, error) {
@@ -483,6 +572,9 @@ func (d *dashboard) load(ctx context.Context, q dashboardQuery) (dashboardData, 
 		}
 		return rows.Err()
 	})
+	if err == nil && d.s.runnerClient != nil {
+		a.Resources = d.resources.snapshot(d.s.runnerClient.resources)
+	}
 	return a, err
 }
 func (d *dashboard) data(w http.ResponseWriter, r *http.Request) {
