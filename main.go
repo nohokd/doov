@@ -177,7 +177,7 @@ func (s *Service) bootstrap(ctx context.Context) error {
 			return e
 		}
 		// Bump the version when extending the idempotent schema.
-		tag, e := tx.Exec(ctx, `insert into doov_migrations values(1) on conflict do nothing`)
+		tag, e := tx.Exec(ctx, `insert into doov_migrations values(2) on conflict do nothing`)
 		if e != nil || tag.RowsAffected() == 0 {
 			return e
 		}

@@ -12,12 +12,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 type work struct {
 	ctx                context.Context
 	dir, remote, token string
+	mergeDate          time.Time
 }
 
 func (t *task) newWork() (*work, error) {
@@ -32,7 +34,7 @@ func (t *task) newWork() (*work, error) {
 	if e != nil {
 		return nil, e
 	}
-	w := &work{t.Context, dir, remote, token}
+	w := &work{ctx: t.Context, dir: dir, remote: remote, token: token}
 	if _, e = w.git("init", "-q"); e != nil {
 		w.close()
 		return nil, e
@@ -109,6 +111,10 @@ func (w *work) input(in string, args ...string) (string, error) {
 	cmd := exec.CommandContext(w.ctx, "git", args...)
 	cmd.Dir = w.dir
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Doov", "GIT_AUTHOR_EMAIL=doov@users.noreply.github.com", "GIT_COMMITTER_NAME=Doov", "GIT_COMMITTER_EMAIL=doov@users.noreply.github.com"}
+	if args[0] == "commit" && !w.mergeDate.IsZero() {
+		date := w.mergeDate.UTC().Format(time.RFC3339)
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+date, "GIT_COMMITTER_DATE="+date)
+	}
 	if (args[0] == "fetch" || args[0] == "push" || args[0] == "ls-remote") && w.token != "" {
 		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + w.token))
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth)
@@ -173,13 +179,59 @@ func (w *work) reviewGuidance(base string) (string, error) {
 	return text, nil
 }
 
+const absent = "0000000000000000000000000000000000000000"
+
+var unexpectedRef = errors.New("unexpected remote ref")
+
+// Only a successful, empty listing proves absence. A third value is neither
+// a receipt nor permission to write, even if it descends from the new tip.
+func (w *work) applied(branch, old, next string) (bool, error) {
+	ref := "refs/heads/" + branch
+	line, e := w.git("ls-remote", "--refs", w.remote, ref)
+	if e != nil {
+		return false, e
+	}
+	got := absent
+	if line != "" {
+		oid, name, ok := strings.Cut(line, "\t")
+		if !ok || name != ref || !sha.MatchString(oid) || oid == absent {
+			return false, fmt.Errorf("%w: invalid listing for %s", unexpectedRef, ref)
+		}
+		got = oid
+	}
+	switch got {
+	case next:
+		return true, nil
+	case old:
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: %s is %s, expected %s or %s", unexpectedRef, ref, got, old, next)
+	}
+}
+
+// Read back even a failed push: the server can commit before the connection
+// drops. If observation fails the durable job will observe again on retry.
+func (w *work) confirm(branch, old, next string, pushErr error) error {
+	done, e := w.applied(branch, old, next)
+	if e != nil {
+		return errors.Join(pushErr, e)
+	}
+	if done {
+		return nil
+	}
+	if pushErr != nil {
+		return pushErr
+	}
+	return fmt.Errorf("remote %s still at %s after push", branch, old)
+}
+
 // Git supplies the advertised old tip to pre-push and uses the same oid in
 // receive-pack's atomic update. Never use a force refspec, even for repairs.
 func (w *work) push(branch, old, next string) error {
 	if !sha.MatchString(old) || !sha.MatchString(next) || !refName.MatchString(branch) {
 		return errors.New("invalid ref")
 	}
-	if old != strings.Repeat("0", 40) {
+	if old != absent {
 		if _, e := w.git("merge-base", "--is-ancestor", old, next); e != nil {
 			return e
 		}
