@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -32,6 +33,7 @@ type localWorker struct {
 	source, branch           string
 	posts                    int
 	answer                   func(int, string) string
+	heads                    map[string]int // additional local PRs in the burst
 	label                    string
 	closed                   bool
 	polls, pulls, deliveries int
@@ -84,9 +86,11 @@ func (x *localWorker) agent(w http.ResponseWriter, r *http.Request) {
 	if x.answer != nil && strings.HasPrefix(prompt, instructions+writer) {
 		model, role = x.Coding, writer
 	}
+	_, rest, _ := strings.Cut(prompt, "). Head: ")
+	head, _, _ := strings.Cut(rest, ".\n")
 	if err != nil || r.Method != "POST" || r.Host != "runner" || r.URL.Path != "/run" ||
 		r.Header.Get("Doov-Policy") != x.runnerPolicy() || r.Header.Get("Doov-Model") != model ||
-		!strings.HasPrefix(prompt, instructions+role) || !strings.Contains(prompt, x.head) || !strings.Contains(prompt, x.base) {
+		!strings.HasPrefix(prompt, instructions+role) || head != x.head && x.heads[head] == 0 || !strings.Contains(prompt, x.base) {
 		x.t.Error("wrong runner request", err)
 		w.WriteHeader(400)
 		return
@@ -314,6 +318,7 @@ func TestPostgresWorkerMerge(t *testing.T) {
 	x.db = db
 	ctx := t.Context()
 	must(t, x.bootstrap(ctx))
+	start := time.Now()
 	x.deliver("pull_request", "opened")
 	x.drain()
 	var h string
@@ -339,6 +344,9 @@ func TestPostgresWorkerMerge(t *testing.T) {
 		gitOut(t, &x.bare, "for-each-ref", "refs/heads/doov") != "" {
 		t.Fatal("wrong advancement, gate recheck or cleanup", n, x.polls)
 	}
+	elapsed := time.Since(start)
+	t.Logf("local Git: 1 PR merged, scripted CI, workers=%d batch=%d elapsed=%v %.2f merges/s",
+		x.Workers, x.Repos["org/r"].Batch, elapsed, 1/elapsed.Seconds())
 }
 
 func TestPostgresProtectedBuild(t *testing.T)   { protectedWorker(t, false) }
