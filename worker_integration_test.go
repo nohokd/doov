@@ -29,6 +29,9 @@ type localWorker struct {
 	*Service
 	*localGit
 	review, ci               checkRun
+	source, branch           string
+	posts                    int
+	answer                   func(int, string) string
 	label                    string
 	closed                   bool
 	polls, pulls, deliveries int
@@ -56,7 +59,7 @@ repos:
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	must(t, err)
 	s := &Service{Config: c, key: key, app: "42", secret: []byte("fixture-webhook-key"), testRemote: f.remote}
-	x := &localWorker{Service: s, localGit: f}
+	x := &localWorker{Service: s, localGit: f, source: "fork/r", branch: "feature"}
 	old := client
 	client = &http.Client{Transport: transport(x.github)}
 	t.Cleanup(func() { client = old })
@@ -69,14 +72,24 @@ repos:
 }
 
 func (x *localWorker) agent(w http.ResponseWriter, r *http.Request) {
-	x.requests.Add(1)
+	n := int(x.requests.Add(1))
 	dir := x.t.TempDir()
 	prompt, err := extractArchive(r.Context(), r.Body, dir)
+	model, role := x.Review, reviewer
+	if x.answer != nil && strings.HasPrefix(prompt, instructions+writer) {
+		model, role = x.Coding, writer
+	}
 	if err != nil || r.Method != "POST" || r.Host != "runner" || r.URL.Path != "/run" ||
-		r.Header.Get("Doov-Policy") != x.runnerPolicy() || r.Header.Get("Doov-Model") != x.Review ||
-		!strings.HasPrefix(prompt, instructions+reviewer) || !strings.Contains(prompt, x.head) || !strings.Contains(prompt, x.base) {
+		r.Header.Get("Doov-Policy") != x.runnerPolicy() || r.Header.Get("Doov-Model") != model ||
+		!strings.HasPrefix(prompt, instructions+role) || !strings.Contains(prompt, x.head) || !strings.Contains(prompt, x.base) {
 		x.t.Error("wrong runner request", err)
 		w.WriteHeader(400)
+		return
+	}
+	if x.answer != nil {
+		encoded, _ := json.Marshal(x.answer(n, prompt))
+		w.Header().Set("Doov-Policy", x.runnerPolicy())
+		io.WriteString(w, toolStep+strings.Replace(cleanReview, `"{\"Verdict\":\"OK\",\"Findings\":[],\"Resolved\":[]}"`, string(encoded), 1))
 		return
 	}
 	for tree, want := range map[string]string{"src": "Value = 2", "base": "Value = 1"} {
@@ -133,16 +146,17 @@ func (x *localWorker) github(r *http.Request) (*http.Response, error) {
 			return object{"repo": object{"full_name": repo}, "ref": ref, "sha": gitOut(t, &x.bare, "rev-parse", gitRef)}
 		}
 		return reply(object{"number": 1, "state": state, "draft": false,
-			"head": side("fork/r", "feature", "refs/pull/1/head"), "base": side("org/r", "main", "refs/heads/main")})
+			"head": side(x.source, x.branch, "refs/pull/1/head"), "base": side("org/r", "main", "refs/heads/main")})
 	case r.Method == "POST" && path == "/check-runs":
-		if body.Head != x.head || body.Status != "in_progress" || body.Name != "doov/review" {
+		if body.Head != x.head || body.Status != "in_progress" || body.Name != "doov/review" || body.External == "" {
 			t.Fatal("unexpected pending review", body)
 		}
+		x.posts++
 		x.review = body.checkRun
-		x.review.ID, x.review.App.ID = 101, 42
+		x.review.ID, x.review.App.ID = 100+int64(x.posts), 42
 		return reply(x.review)
-	case r.Method == "PATCH" && path == "/check-runs/101":
-		if x.review.ID != 101 || body.Name != x.review.Name || body.Status != "completed" {
+	case r.Method == "PATCH" && path == fmt.Sprintf("/check-runs/%d", x.review.ID):
+		if x.review.ID == 0 || body.Name != x.review.Name || body.Status != "completed" {
 			t.Fatal("wrong review completion", body)
 		}
 		x.review.Status, x.review.Conclusion = body.Status, body.Conclusion
@@ -257,10 +271,9 @@ func TestLocalWorkerTransports(t *testing.T) {
 	if r.Verdict != "OK" || len(usage) != 2 || x.requests.Load() != 1 {
 		t.Fatal("incorrect review", r, usage)
 	}
-	id, err := j.gh.check(ctx, x.head, 0, "", "")
+	run, err := j.gh.createReview(ctx, x.head, "fixture")
 	must(t, err)
-	_, err = j.gh.check(ctx, x.head, id, "OK", text)
-	must(t, err)
+	must(t, j.complete(x.head, run.ID, "OK", text))
 	must(t, j.gh.labels(ctx, 1, "OK"))
 	if x.review.Conclusion != "success" || x.label != "doov:ok" {
 		t.Fatal(x.review, x.label)
