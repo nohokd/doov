@@ -6,6 +6,19 @@ jobs:
   smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: doov_test
+          POSTGRES_PASSWORD: synthetic-db
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d doov_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     env:
       DOOV_REQUIRE_UNIX: "1"
     steps:
@@ -16,13 +29,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Go checks with real Unix sockets
+      - name: Go checks with real Unix sockets and PostgreSQL
+        env:
+          DOOV_TEST_DATABASE_URL: postgres://postgres:synthetic-db@127.0.0.1:${{ job.services.postgres.ports[5432] }}/doov_test?sslmode=disable
+        shell: bash
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
           go build ./...
-          go test -count=1 ./...
-          go test -count=1 -race ./...
+          check_tests() {
+            go test -v -count=1 "$@" ./... | tee "$RUNNER_TEMP/tests.log"
+            awk '
+              /^--- SKIP: Test.*Postgres/ { print "Database test skipped:", $3; exit 1 }
+              /^--- PASS: TestPostgresWorkerMerge / { merged = 1 }
+              END { if (!merged) { print "Missing worker merge pass"; exit 1 } }
+            ' "$RUNNER_TEMP/tests.log"
+          }
+          check_tests
+          check_tests -race
       - name: Compose 2.40.3 and Docker integration
         run: |
           export COMPOSE_BIN="$RUNNER_TEMP/compose"

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -24,15 +23,11 @@ func (t *task) cleanup() error {
 	if !sha.MatchString(h) {
 		return errors.New("invalid temporary ref")
 	}
-	dir, e := os.MkdirTemp("", "doov-clean-")
+	w, e := t.newWork()
 	if e != nil {
 		return e
 	}
-	w := work{t.Context, dir, "https://github.com/" + t.Repo + ".git", t.gh.token}
 	defer w.close()
-	if _, e = w.git("init", "-q"); e != nil {
-		return e
-	}
 	ref := "refs/heads/doov/candidate-" + h
 	current, e := w.git("ls-remote", w.remote, ref)
 	if e != nil || current != h+"\t"+ref {
@@ -139,6 +134,31 @@ func (t *task) eligible(a PR) (bool, error) {
 	}
 	return evaluate(a.Head, t.Prerequisites, runs) == "pass", nil
 }
+
+// Check each first-parent delta as it is built and again on the fetched
+// candidate. Neither a successful model review nor a gate skip is consent.
+func (t *task) integrationOK(w *work, a PR, tip string) (bool, error) {
+	path, composed, e := w.integrationRisk(a.Snapshot, tip)
+	if e != nil || path == "" {
+		return e == nil, e
+	}
+	if composed {
+		reason := fmt.Sprintf("Merge changes protected path %q beyond the reviewed head; update the PR against the target for human review", path)
+		return false, t.failed([]PR{a}, reason, false)
+	}
+	var approved bool
+	e = t.row(`select exists(select from runs where repo=$1 and num=$2 and head=$3 and base=$4
+		and role='maintainer' and result->>'Action'='approve' and result->>'CheckID'=$5)`,
+		t.Repo, a.Num, a.Head, a.Base, fmt.Sprint(a.Check)).Scan(&approved)
+	if e != nil {
+		return false, e
+	}
+	if !approved || a.Check <= 0 {
+		return false, t.human(a, fmt.Sprintf("Protected path requires human review: %q", path))
+	}
+	return true, nil
+}
+
 func (t *task) build(group []PR) error {
 	first := group[0]
 	w, e := t.checkout(first.Snapshot)
@@ -152,7 +172,7 @@ func (t *task) build(group []PR) error {
 	var members []Snapshot
 	for i, a := range group {
 		if i > 0 {
-			if _, e = w.git("fetch", "--no-tags", w.remote, fmt.Sprintf("refs/pull/%d/head", a.Num)); e != nil {
+			if e = w.fetchSnapshot(a.Snapshot); e != nil {
 				return e
 			}
 		}
@@ -186,7 +206,11 @@ func (t *task) build(group []PR) error {
 			}
 			return t.add("conflict", a.Snapshot, nil)
 		}
-		if _, e = w.commit(fmt.Sprintf("Merge #%d via Doov", a.Num)); e != nil {
+		tip, e := w.commit(fmt.Sprintf("Merge #%d via Doov", a.Num))
+		if e != nil {
+			return e
+		}
+		if ok, e := t.integrationOK(w, a, tip); !ok {
 			return e
 		}
 		members = append(members, a.Snapshot)
@@ -273,10 +297,20 @@ func (t *task) test(c Candidate) error {
 		}
 	}
 	w, e := t.checkout(group[0].Snapshot)
+	if errors.Is(e, stale) {
+		return finish("stale")
+	}
 	if e != nil {
 		return e
 	}
 	defer w.close()
+	for _, a := range group[1:] {
+		if e = w.fetchSnapshot(a.Snapshot); errors.Is(e, stale) {
+			return finish("stale")
+		} else if e != nil {
+			return e
+		}
+	}
 	ref := "refs/heads/" + c.Branch
 	current, e := w.git("ls-remote", w.remote, ref)
 	if e != nil {
@@ -285,10 +319,10 @@ func (t *task) test(c Candidate) error {
 	if current != c.SHA+"\t"+ref {
 		return finish("stale")
 	}
-	if _, e = w.git("fetch", "--no-tags", w.remote, ref); e != nil {
+	if _, e = w.git("fetch", "--no-tags", "--no-write-fetch-head", w.remote, ref+":refs/doov/candidate"); e != nil {
 		return e
 	}
-	tip, e := w.git("rev-parse", "FETCH_HEAD")
+	tip, e := w.git("rev-parse", "--verify", "refs/doov/candidate")
 	if e != nil {
 		return e
 	}
@@ -298,7 +332,15 @@ func (t *task) test(c Candidate) error {
 	if e = w.verifyBatch(c); e != nil {
 		return e
 	}
-	for _, a := range group {
+	for i, a := range group {
+		tip := fmt.Sprintf("%s~%d", c.SHA, len(group)-1-i)
+		ok, e := t.integrationOK(w, a, tip)
+		if e != nil {
+			return e
+		}
+		if !ok {
+			return finish("failed")
+		}
 		pass, e := t.eligible(a)
 		if e != nil {
 			return e

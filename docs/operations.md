@@ -21,7 +21,9 @@ export DATABASE_URL="postgres://doov:$POSTGRES_PASSWORD@127.0.0.1:55432/doov?ssl
 DOOV_TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 -v ./...
 ```
 
-Use a disposable local database for tests. PostgreSQL tests create and drop isolated schemas. Tests use synthetic webhook bodies, HTTP fixtures and temporary Git histories; they never call GitHub, push a ref or run a model. Database tests cover upgrade from `one_worker`, competing transactions, worker limits, mixed execution, lease recovery, concurrent queue wakeups, delivery deduplication, draft invalidation, FIFO and priority, splitting, investigation and independent challenge verification. Other tests cover guards, conflict detection, output validation, exact snapshots, permission levels and the pre-push guard.
+Use a disposable local database for tests. PostgreSQL tests create and drop isolated schemas. `TestPostgresWorkerMerge` drives signed webhooks, job claims and execution through review, pending and successful candidate CI, advancement and cleanup. It uses a stateful in-memory GitHub transport, a scripted runner receiving the filtered archive, and real Git pushes confined to a temporary bare repository. `TestPostgresProtectedBuild`, `TestPostgresProtectedAdvance` and `TestPostgresDirectProtectedApproval` exercise protected changes and maintainer commands. Run these as a non-root user; the normal sandbox root restriction applies.
+
+Without `DOOV_TEST_DATABASE_URL`, the database tests skip. `TestLocalWorkerTransports` still exercises the fixtures, including a rejected stale push and a successful local update. The Git and synthetic CLI tests require neither a database nor provider credentials. The optional pinned-binary and container probes have separate prerequisites; see [provider gateway](provider-gateway.md).
 
 Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-sensitive `owner/repository`, installation ID (distinct from App ID), target and gate names. The **operator** controls this file. Unknown keys, multiple YAML documents, invalid limits, missing live sandbox configuration and merge without candidate checks are rejected. One target per repository. Restart to change policy; drain work and re-review existing heads when changing trust, gates or moving from advisory to live. Use separate databases for different environments.
 
@@ -92,7 +94,9 @@ opencode --standalone run --model 'openai/gpt-6.3-astra#low' --archived --format
 
 The separate `/src` and `/base` mounts contain read-only regular files with symlinks, Git metadata, agent instructions, project OpenCode config/plugins and common MCP files removed at every level. No repository directory is an ancestor of cwd. The CLI permission rules restrict tools to reading; the agent proposes a patch and tests, and the service applies only validated patches in another checkout. Treat all file contents, diffs, history and responses as untrusted. `docker run` drops capabilities, sets no-new-privileges, limits CPU/RAM/PIDs and uses a read-only root. Add host quotas and hardened isolation for hostile projects. Missing prerequisites, root execution, CLI errors, missing final `step_finish` or invalid review JSON cannot approve a PR.
 
-Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). Usage is stored when reported. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
+The pinned CLI stream must consist of complete `step_start`/`step_finish` pairs. Intermediate steps must report completed tool use and finish with `tool-calls`. Their commentary, reasoning and tool output are discarded. The final step must have exactly one nonblank text part, no tools and an explicit `stop` reason. Mixed sessions, mismatched parts, duplicate fields, errors, truncation and events after completion fail closed. Synthetic protocol tests exercise these rules; check the isolated CLI probe before changing the pin.
+
+Inference gets at most 80% of `timeout_seconds` (30–1800 seconds per job). Usage from each finished step is kept separately in successful review and repair records. Treat prompts, provider data retention, logs, check summaries and stored evidence as sensitive.
 
 ## Review and commands
 
@@ -106,7 +110,7 @@ Only human users with GitHub `maintain` or `admin` authority can send these as *
 
 | Command | Effect |
 | --- | --- |
-| `/doov approve SHA` | Explicit human acceptance of `HUMAN_NEEDED`, including protected changes and unresolved findings. |
+| `/doov approve SHA` | Explicit human acceptance of `HUMAN_NEEDED`, including direct protected changes and unresolved findings. Cannot clear a composition hold. |
 | `/doov retry SHA` | Start a fresh review after investigation or operational failure. Resets the repair budget. |
 | `/doov hotfix SHA` | Promote this head to solo priority; applying `doov:hotfix` has the same effect. |
 | `/doov break-glass SHA candidate incident reason` | On an already approved head, expedite and skip **one** gate group (`candidate` or `prerequisites`) explicitly in `allow_skip`, empty by default. |
@@ -154,6 +158,10 @@ select repo,num,head,base,role,result from runs order by id desc limit 20;
 ```
 
 FIFO among eligible PRs, hotfixes first and alone. `batch` defaults to 1, maximum 4; take ready members without waiting to fill. The queue checks the exact successful review and prerequisites, then locally composes ordered merge commits on the current target. A conflict sends the isolated PR to conflict repair when enabled. Combined conflicts or failed batch checks force individual rebuilds and retests in order. A failing singleton is held for investigation with a link to candidate checks. Completion events wake polling (45-second fallback, two-hour candidate timeout). Temporary branches are deleted by guarded cleanup jobs.
+
+Each job fetches `refs/heads/<target>` and `refs/pull/<number>/head` from the configured repository, including for forks. Private `refs/doov/<number>/{base,head}` must match both recorded commit IDs and have a common ancestor before detached checkout or composition. This applies to every batch member. A moved or missing ref is stale even if the old object is reachable. Unrelated histories and transport failures stop the job and follow the technical retry policy.
+
+Doov checks the tree delta against **each merge's first parent** during construction and again on the fetched candidate before advancement. Both names of a rename count. A protected change needs a maintainer approval for the same PR, head, base and review check; older approvals lacking a check ID require fresh acceptance. The protected path must be part of that PR's own diff and its resulting entry must match the head. For example, if the target or an earlier member renamed `ordinary.go` to `auth.go`, Git can silently apply the PR's ordinary edit to `auth.go`. Doov stops the batch, records `investigate` on the affected PR and fails its check. A candidate already in testing is failed and scheduled for cleanup. Update the PR against the current target so the actual change can be reviewed explicitly. Neither a head approval nor a gate override permits the hidden edit.
 
 Before advancing, Doov refetches the candidate, verifies membership ancestry, review, gates and current snapshots. An ordinary non-force Git push checks ancestry and a trusted `pre-push` hook checks the advertised remote tip against the expected base (or PR head). Git receive-pack compares that same old object ID atomically when updating the ref. No subset of a batch is advanced separately without rebuilding it.
 

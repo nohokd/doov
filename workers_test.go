@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -290,12 +289,15 @@ func TestPostgresCompetingClaims(t *testing.T) {
 
 func TestPostgresModelExecution(t *testing.T) {
 	db := postgres(t)
+	f := newLocalGit(t)
+	f.ref("refs/pull/2/head", f.head)
+	head, base := f.head, f.base
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	_, e := db.Exec(ctx, schema)
 	must(t, e)
 	const repo = "org/r"
-	s := Service{db: db, app: "42", Config: Config{Workers: 3, ReviewWorkers: 2, RepairWorkers: 2, Timeout: 30,
+	s := Service{db: db, app: "42", testRemote: f.remote, Config: Config{Workers: 3, ReviewWorkers: 2, RepairWorkers: 2, Timeout: 30,
 		Repos: map[string]Policy{repo: {Installation: 1, Target: "main", Live: true, Repair: true, RepairPrefix: "feature/"}}}}
 	s.key, e = rsa.GenerateKey(rand.Reader, 2048)
 	must(t, e)
@@ -312,11 +314,8 @@ func TestPostgresModelExecution(t *testing.T) {
 		_, e = db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values('org/r',$1,$2,$2,$3)`, n, k, Payload{Snapshot: p})
 		must(t, e)
 	}
-	// Stub every Git operation. Disabled inference would normally escalate
+	// Disabled inference would normally escalate
 	// via a live check; the last read must veto publication and roll back.
-	dir := t.TempDir()
-	must(t, os.WriteFile(dir+"/git", []byte("#!/bin/sh\nif [ \"$1 $2\" = 'cat-file -t' ]; then echo commit; fi\n"), 0700))
-	t.Setenv("PATH", dir)
 	old := client
 	var executions sync.WaitGroup
 	defer func() {
