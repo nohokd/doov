@@ -234,6 +234,52 @@ func TestPostgresWorkers(t *testing.T) {
 	}
 }
 
+func TestPostgresCheckBurst(t *testing.T) {
+	db := postgres(t)
+	x := newLocalWorker(t, newLocalGit(t))
+	x.db = db
+	ctx := t.Context()
+	must(t, x.bootstrap(ctx))
+	x.deliver("check_run", "completed")
+	x.deliver("workflow_run", "completed")
+	first := x.until("checks")
+	x.deliver("check_run", "completed")
+	// The running wake still precedes the next poll. Both the wake and a
+	// branch refresh must be executable with the token endpoint offline.
+	offline := transport(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected authentication")
+	})
+	client.Transport = offline
+	must(t, x.execute(ctx, first))
+	poll, err := x.take(ctx)
+	must(t, err)
+	if poll.Kind != "queue" {
+		t.Fatal("redundant wake", poll)
+	}
+	// A notification during a poll needs another wake. Make the poll see
+	// no eligible PRs so it exits, then verify a new poll is admitted.
+	x.deliver("workflow_run", "completed")
+	client.Transport = transport(x.github)
+	must(t, x.execute(ctx, poll))
+	x.drain()
+	var ok bool
+	must(t, db.QueryRow(ctx, `select (select count(*) from deliveries)=4
+		and (select count(*) from jobs where kind='checks' and state='done')=2
+		and (select count(*) from jobs where kind='queue' and state='done')=2`).Scan(&ok))
+	if !ok {
+		t.Fatal("lost delivery or wake")
+	}
+	x.sql(`insert into prs(repo,num,snapshot,status) values('org/r',1,$1,'review')`, x.job().Snapshot)
+	must(t, pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		return enqueue(ctx, tx, "org/r", 0, "refresh", "push", Payload{Snapshot: Snapshot{Branch: "main"}})
+	}))
+	client.Transport = offline
+	j := x.until("sync")
+	if j.N != 1 || x.execute(ctx, j) == nil {
+		t.Fatal("refresh did not enqueue an authenticated sync")
+	}
+}
+
 func TestPostgresConcurrentWake(t *testing.T) {
 	db := postgres(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

@@ -66,6 +66,8 @@ Use the actual names/producer App IDs from GitHub check runs, not arbitrary stat
 
 `workers` caps all running jobs across repositories (1–32, default **2**, example **3**). `review_workers` covers reviews and verification; `repair_workers` covers fixes and conflict resolution. Each defaults to `workers` and can be set from 1 to `workers`. With the example, two reviews and one repair can run together, or one review and two repairs. Queue and other control jobs run exclusively within their repository. **Upgrading?** Stop all old instances before starting the new version. See [worker limits and upgrades](docs/operations.md#worker-limits-and-upgrades).
 
+For the 100–200 PR merges/day goal, see the [local workload benchmark and capacity calculation](docs/operations.md#workload-and-capacity).
+
 ### 3. Set up CI
 
 - Run prerequisite checks on each PR's **actual head SHA**.
