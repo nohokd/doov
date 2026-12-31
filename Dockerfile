@@ -3,6 +3,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go schema.sql dashboard.html dashboard.js dashboard.css ./
+COPY docs/mascot.png ./docs/
 RUN CGO_ENABLED=0 go build -trimpath -o /doov .
 
 FROM docker:28.5.2-cli AS cli
