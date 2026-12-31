@@ -146,6 +146,47 @@ Only model jobs can overlap within a repository. Each gets a private checkout an
 
 Use identical versions, limits and trusted policies on all replicas sharing a jobs table. Each process starts `workers` worker loops. PostgreSQL serializes only admission with a transaction advisory lock and counts running claims across replicas in a fresh READ COMMITTED statement. Different databases/schemas have independent limits. Each running job holds a connection for its transaction; the default pool is raised to at least `workers + 4` per process. An explicit `pool_max_conns` below that fails startup. Provision the database for the combined pools, and keep idle-in-transaction timeouts above the maximum job duration.
 
+### Workload and capacity
+
+Use the local quickstart's **disposable** `DOOV_TEST_DATABASE_URL`, a non-root user, Git and a populated Go module cache. Both tests must **pass**; a skip gives no measurement. Run on an otherwise idle host and compare several runs with the same Git, Go, PostgreSQL and storage. No installation, model key, Docker daemon or external network is needed.
+
+```sh
+: "${DOOV_TEST_DATABASE_URL:?set a disposable local test database}"
+GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go test -count=3 -v \
+  -run '^TestPostgres(Workload|WorkerMerge)$' .
+```
+
+* `TestPostgresWorkload` times a burst in **one repository**. It seeds 200 distinct tiny local Git heads and starts at the model stage (150 reviews, 50 repairs with existing blockers). The timer includes inserting PR state and jobs, delivering 200 signed check events, and draining due work. Repairs challenge the findings, generating 50 independent verifications. Each model job uses real Git, a filtered archive and a scripted local runner. The GitHub transport is in memory. A separate PR is already in candidate CI. Its polls compete for the repository; it must stay put until the test signals success and checks advancement and cleanup after timing.
+* The driver fills slots with `take` before each wave of concurrent `execute` calls. This exercises the real PostgreSQL claims, exclusions, lease checks and commits without idle worker sleeps. The wave barrier can also leave slots idle. Rates count **jobs claimed** (including repeat polls) and **PRs reaching OK**. Wait is PostgreSQL `started_at - due` for one-shot burst jobs; it includes time since transaction start and excludes the rescheduled poll whose due time changes. The test checks limits, retries, duplicate work, per-class completion and the single expected delayed poll. A bounded drain catches starvation in this burst. The existing worker tests cover competing claimants and priority aging.
+* `TestPostgresWorkerMerge` times **one actual local merge per repetition** from signed open event through review, pending then successful CI, guarded target advancement, parent checks and temporary ref cleanup. Each repetition starts fresh. Both tests exclude initial fixture setup. CI and model responses are scripted; the 200 burst PRs stop at approval.
+
+Local sample (Linux, Go 1.27.5, Git 2.56.1, disposable PostgreSQL, limits 4 total / 3 review / 2 repair):
+
+| Burst | Claims | Installation token requests | Elapsed | PRs to OK/s | Job wait p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before, one run | 718 | 718 | 27.83 s | 7.2 | 19.99 s |
+| After, three isolated runs (median) | 519 | 518 | 23.00 s | 8.7 | 16.40 s |
+
+The 200 signed notifications needed one `checks` wake instead of 200 and that wake needed no token. The remaining work was 250 model jobs, 200 labels and 68 candidate polls. Peaks were 4/4 total, 3/3 review and 1/2 repair. Isolated bursts took 22.57–26.80 s. Three separate one-worker, batch-one local merges took 1.17–1.25 s each.
+
+The inputs and expected PR outcomes are fixed. The 30-second control priority window means elapsed time can affect how many reviews share a poll. A run alongside other tests took 43.97 s and made 57 polls; all 200 PRs still reached OK. Compare work counts first: removing short jobs changes the mix behind jobs/s and wait percentiles. Use the timings as observations, with the three-minute test deadline as a guard against a stalled run.
+
+#### Budget for 100–200 merged PRs/day
+
+1. **One candidate per target.** Measure elapsed minutes per candidate cycle including build, CI queue and runtime, wake delay, revalidation, advancement, cleanup and stalls waiting for eligible heads or exclusive access. Use effective batch size `B = merged PRs / attempted cycles` (charge failed, stale and split attempts too). For `M` available minutes/day the ceiling is `M × B / mean cycle minutes`. At 1,440 minutes the maximum mean minutes/cycle are:
+
+   | Effective B | 100/day | 200/day |
+   | ---: | ---: | ---: |
+   | 1 | 14.4 | 7.2 |
+   | 2 | 28.8 | 14.4 |
+   | 4 | 57.6 | 28.8 |
+
+   Example assumptions: 12 minutes CI plus 2 minutes of other elapsed time, 80% available (1,152 minutes). Two PRs per attempt allow about 164/day; 200/day requires `200 × 14 / 1152 ≈ 2.43` on average. `batch` is a cap (1–4). Only compatible approvals on the same reviewed base can share a candidate. Each target move can trigger fresh reviews of the remaining PRs. Measure that cost; keep the base and gate checks intact.
+2. **Worker minutes.** For each merged PR, include all review/verify and repair/conflict attempts, abandoned work and control time. Multiply each class's minutes per merge by the goal and compare with `M × class limit`; compare their sum plus controls with `M × workers`. These are necessary bounds. Exclusive controls must also fit in the repository timeline. Example: 200 first reviews, 50 repairs and 50 follow-up reviews at 3 minutes/review and 6 minutes/repair need 750 review and 300 repair slot-minutes before controls. The burst starts after the first review on repair PRs, so it measures fewer invocations.
+3. **Model and API quotas.** Count requests and input/output tokens across all steps, including retries and failed calls. For the example's 300 invocations at an assumed 2 requests and 20,000 metered tokens each, budget 600 requests and 6 million tokens/day. A shared 5 million token daily limit caps this mix at about 166 PRs/day even with spare slots. Check peak requests/minute, tokens/minute, concurrent requests and cost for each selected route; four invocations in one minute could require 80,000 tokens. Compare GitHub API and installation-token use with the installation's limits too.
+
+Use the lowest applicable bound. Add target capacities only where targets operate independently; worker, provider and installation budgets may be shared. Compare actual 24-hour merges, overdue work and CI times over several days. If backlog age grows while slots are idle, inspect write holds, pending controls, runner health and CI before increasing workers. Local timings alone cannot establish a production merge rate.
+
 ### Planned stops and interruption recovery
 
 Pause webhook traffic and let the queue settle **before** an upgrade. Check delayed work and outstanding writes too:
@@ -176,6 +217,8 @@ select repo,num,head,base,role,result from runs order by id desc limit 20;
 ```
 
 FIFO among eligible PRs, hotfixes first and alone. `batch` defaults to 1, maximum 4; take ready members without waiting to fill. The queue checks the exact successful review and prerequisites, then locally composes ordered merge commits on the current target. A conflict sends the isolated PR to conflict repair when enabled. Combined conflicts or failed batch checks force individual rebuilds and retests in order. A failing singleton is held for investigation with a link to candidate checks. Completion events wake polling (45-second fallback, two-hour candidate timeout). Temporary branches are deleted by guarded cleanup jobs.
+
+Each accepted check/workflow delivery retains its own receipt. Completions share one waiting or running `checks` job per repository. This job only wakes a separate `queue` poll, which reads current GitHub state under repository exclusivity. A completion during the poll can enqueue another wake. Both `checks` and branch `refresh` run entirely in PostgreSQL; their successors authenticate normally.
 
 Each job fetches `refs/heads/<target>` and `refs/pull/<number>/head` from the configured repository, including for forks. Private `refs/doov/<number>/{base,head}` must match both recorded commit IDs and have a common ancestor before detached checkout or composition. This applies to every batch member. A moved or missing ref is stale even if the old object is reachable. Unrelated histories and transport failures stop the job and follow the technical retry policy.
 
@@ -220,6 +263,8 @@ Login exchanges the key for a signed, HttpOnly, SameSite=Strict session cookie v
 
 A separate read-only GitHub token initially reads all open and unmerged closed PRs, plus merges from the last seven days; then refreshes open and recently updated closed PRs roughly every 30 seconds per inventory cycle, with stale/error indicators. It does not admit work into the engine. It displays every open PR including drafts, PRs targeting other branches, and PRs not yet reviewed. The review state is tied to the current head/base. Recently merged PRs show **at most 10 and only those merged within seven days** (globally or within the selected repository). Non-merged PRs, runs and jobs have independent 25-entry pages. Authenticated WebSockets push changed database snapshots every two seconds, preserve filters/pages, and reconnect automatically; live review state depends on the worker transaction having committed. Long-running or failed jobs are visible separately. The GitHub inventory may lag until its next refresh. No historical merge beyond seven days is displayed.
 
+
+The summary counts GitHub `merged_at` timestamps in the last 24 hours across the selected inventory, including merges outside Doov and independent of the ten-row list. Check inventory freshness first. Jobs due includes blocked waiting jobs; oldest due is their earliest scheduled time. Future polls and backoffs are delayed. Running claims occupy active slots until released or recovered; review includes verification, repair includes conflict resolution. Counts follow the repository filter; slot limits are shared across all repositories.
 
 ## MCP (optional)
 
