@@ -106,7 +106,7 @@ func config(data []byte) (Config, error) {
 			p.Batch = 1
 			c.Repos[name] = p
 		}
-		if !repoName.MatchString(name) || strings.Contains(name, "..") || !validRef(p.Target) || p.Installation <= 0 || p.Batch < 1 || p.Batch > 4 || p.Live && s.Image == "" || p.Merge && len(p.Candidate) == 0 {
+		if !repoName.MatchString(name) || strings.Contains(name, "..") || !validRef(p.Target) || p.Installation <= 0 || p.Batch < 1 || p.Batch > 4 || p.Live && !s.enabled() || p.Merge && len(p.Candidate) == 0 {
 			return c, bad
 		}
 		for _, g := range append(p.Prerequisites, p.Candidate...) {
@@ -125,10 +125,11 @@ func config(data []byte) (Config, error) {
 
 type Service struct {
 	Config
-	db     *pgxpool.Pool
-	secret []byte
-	key    *rsa.PrivateKey
-	app    string
+	runnerClient *runnerClient
+	db           *pgxpool.Pool
+	secret       []byte
+	key          *rsa.PrivateKey
+	app          string
 }
 
 //go:embed schema.sql
@@ -186,7 +187,22 @@ func (s *Service) bootstrap(ctx context.Context) error {
 func main() {
 	file := flag.String("config", "doov.yaml", "trusted policy")
 	validate := flag.Bool("validate", false, "validate configuration and exit")
+	broker := flag.Bool("broker", false, "serve private Docker runner only")
+	runnerHealth := flag.Bool("runner-health", false, "probe the configured runner socket and exit")
+	httpHealth := flag.Bool("http-health", false, "probe the local app and exit")
 	flag.Parse()
+	if *httpHealth {
+		client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := client.Get("http://127.0.0.1:8080/health")
+		if err != nil {
+			os.Exit(1)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		return
+	}
 	b, e := os.ReadFile(*file)
 	if e != nil {
 		log.Fatal(e)
@@ -194,6 +210,18 @@ func main() {
 	c, e := config(b)
 	if e != nil {
 		log.Fatal(e)
+	}
+	if *runnerHealth {
+		if c.Sandbox.RunnerSocket == "" || c.runner().runnerHealth(context.Background()) != nil {
+			log.Fatal(runnerFailure)
+		}
+		return
+	}
+	if *broker {
+		if e = runBroker(c, *validate); e != nil {
+			log.Fatal(e)
+		}
+		return
 	}
 	if e = c.checkModelKeys(); e != nil {
 		log.Fatal(e)
@@ -211,6 +239,13 @@ func main() {
 		return
 	}
 	s := Service{Config: c, app: os.Getenv("GITHUB_APP_ID"), secret: []byte(os.Getenv("WEBHOOK_SECRET"))}
+	if c.Sandbox.RunnerSocket != "" {
+		client := c.runner()
+		if e = client.runnerHealth(context.Background()); e != nil {
+			log.Fatal(e)
+		}
+		s.runnerClient = &client
+	}
 	if len(s.secret) < 16 || !regexp.MustCompile(`^[1-9]\d*$`).MatchString(s.app) || os.Getenv("DATABASE_URL") == "" {
 		log.Fatal("missing or invalid environment")
 	}
@@ -249,7 +284,7 @@ func main() {
 	}
 	mux.HandleFunc("POST /webhook", s.webhook)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		if s.db.Ping(r.Context()) != nil {
+		if s.db.Ping(r.Context()) != nil || s.runnerClient != nil && s.runnerClient.runnerHealth(r.Context()) != nil {
 			w.WriteHeader(503)
 		}
 	})

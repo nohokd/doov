@@ -20,13 +20,20 @@ import (
 
 // Only a disposable copy crosses the sandbox boundary. No Git metadata,
 // symlinks, host environment or writable path back into the checkout.
+func excluded(name string) bool {
+	switch strings.ToLower(name) {
+	case ".git", ".opencode", "opencode.json", "opencode.jsonc", "agents.md", "claude.md", "review.md", ".claude", ".agents", ".mcp.json", "mcp.json", ".husky":
+		return true
+	}
+	return false
+}
+
 func copyTree(from, to string) error {
 	return filepath.WalkDir(from, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
-		switch strings.ToLower(d.Name()) {
-		case ".git", ".opencode", "opencode.json", "opencode.jsonc", "agents.md", "claude.md", "review.md", ".claude", ".agents", ".mcp.json", "mcp.json", ".husky":
+		if excluded(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -110,13 +117,17 @@ func events(data []byte) (string, []Usage, error) {
 	}
 	return text.String(), usage, nil
 }
-func (s Sandbox) args(name, dir, base, model, network string) []string {
-	return []string{"--config", "/nonexistent", "run", "--name", name, "--pull=never", "--rm", "-i", "--network=" + network,
+func restrictedArgs(name, network, uid string) []string {
+	return []string{"--name", name, "--pull=never", "--rm", "-i", "--network=" + network,
 		"--log-driver=none", "--ulimit=core=0",
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=2", "--memory=2g",
-		"--user", userID(), "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777", "--workdir=/tmp",
-		"--mount", "type=bind,src=" + dir + ",dst=/src,readonly",
-		"--mount", "type=bind,src=" + base + ",dst=/base,readonly", s.Image, model}
+		"--user", uid, "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777", "--workdir=/tmp"}
+}
+func (s Sandbox) args(name, dir, base, model, network string) []string {
+	args := append([]string{"--config", "/nonexistent", "run"}, restrictedArgs(name, network, userID())...)
+	return append(args,
+		"--mount", "type=bind,src="+dir+",dst=/src,readonly",
+		"--mount", "type=bind,src="+base+",dst=/base,readonly", s.Image, model)
 }
 func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, error) {
 	s := t.s.Sandbox
@@ -125,12 +136,16 @@ func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, erro
 		model = t.s.Coding
 	}
 	route, e := s.route(model)
-	if e != nil || route.network == "" || os.Getuid() == 0 {
+	if e != nil || !s.enabled() || os.Getuid() == 0 {
 		return "", nil, errors.New("sandbox unavailable")
 	}
-	key, e := route.key()
-	if e != nil {
-		return "", nil, e
+	var key string
+	if s.RunnerSocket == "" {
+		if key, e = route.key(); e != nil {
+			return "", nil, e
+		}
+	} else if t.s.runnerClient == nil {
+		return "", nil, runnerFailure
 	}
 	dir, e := os.MkdirTemp("", "doov-src-")
 	if e != nil {
@@ -153,14 +168,21 @@ func (t *task) infer(w *work, writer bool, prompt string) (string, []Usage, erro
 	if e = copyTree(raw, base); e != nil {
 		return "", nil, e
 	}
+	ctx, cancel := context.WithTimeout(t.Context, t.s.inferenceTimeout())
+	defer cancel()
+	if s.RunnerSocket != "" {
+		data, err := t.s.runnerClient.runRemote(ctx, model, prompt, dir, base)
+		if err != nil {
+			return "", nil, err
+		}
+		return events(data)
+	}
 	var id [12]byte
 	if _, e = rand.Read(id[:]); e != nil {
 		return "", nil, e
 	}
 	name := "doov-" + hex.EncodeToString(id[:])
 	args := s.args(name, dir, base, model, route.network)
-	ctx, cancel := context.WithTimeout(t.Context, time.Duration(t.s.Timeout*8/10)*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin"}
 	// The first line is consumed by agent.sh before it creates task.txt.
