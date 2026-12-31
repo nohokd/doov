@@ -4,4 +4,7 @@
 !go.sum
 !doov.yaml
 !schema.sql
+!dashboard.html
+!dashboard.js
+!dashboard.css
 !agent.sh
