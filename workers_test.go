@@ -88,7 +88,7 @@ func TestPostgresWorkers(t *testing.T) {
 	exec(schema)
 	exec(`create table doov_migrations(version int primary key);
 	      insert into doov_migrations values(1);
-	      drop index one_pr_worker, one_branch_writer, pending_candidate_write;
+	      drop index one_pr_worker, one_branch_writer, pending_candidate_write, pending_pr_write;
 	      alter table jobs drop column started_at;
 	      create unique index one_worker on jobs(repo) where state='running';
 	      insert into repos values('org/r'),('org/other')`)
@@ -131,7 +131,7 @@ func TestPostgresWorkers(t *testing.T) {
 		}
 	}
 
-	for _, k := range []string{"sync", "invalidate", "command", "refresh", "labels", "queue", "create", "advance", "cleanup", "checks", "future"} {
+	for _, k := range []string{"sync", "invalidate", "command", "refresh", "labels", "queue", "create", "advance", "push", "pending", "cleanup", "checks", "future"} {
 		exec("truncate jobs")
 		add(repo, 1, "review", "a")
 		first := want("review", 1)
@@ -160,6 +160,21 @@ func TestPostgresWorkers(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "pending_candidate_write" {
 		t.Fatal("missing write exclusion after upgrade", err)
+	}
+
+	// Delayed PR writes hold the PR and its repair branch. A blocked sync
+	// mustn't starve models on unrelated PRs in the same repository.
+	exec("truncate jobs")
+	add(repo, 1, "push", "a")
+	exec(`update jobs set state='dead'`)
+	add(repo, 1, "sync", "")
+	add(repo, 2, "conflict", "a")
+	add(repo, 3, "review", "b")
+	want("review", 3)
+	blocked()
+	_, err = db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values('org/r',1,'pending','pending:1','{}')`)
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "pending_pr_write" {
+		t.Fatal("missing PR write exclusion after upgrade", err)
 	}
 
 	// Live sync interleaves labels and models. Drain the short jobs first.

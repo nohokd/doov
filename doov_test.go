@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -519,9 +520,11 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 				t.Fatal(string(b))
 			}
 			conclusions = append(conclusions, string(b))
-			body = `{"id":42}`
+			body = fmt.Sprintf(`{"id":42,"name":"doov/review","app":{"id":42},"head_sha":%q,"status":"completed","conclusion":"failure"}`, head)
 		case "/repos/example/project/check-runs":
-			body = `{"id":42}`
+			var run checkRun
+			must(t, json.NewDecoder(r.Body).Decode(&run))
+			body = fmt.Sprintf(`{"id":42,"name":"doov/review","status":"in_progress","app":{"id":42},"head_sha":%q,"external_id":%q}`, head, run.External)
 		default:
 			t.Fatal(r.URL.Path)
 		}
@@ -533,7 +536,17 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 	x := task{Context: ctx, Tx: tx, Job: j, Policy: Policy{Target: "main", Live: true}, gh: github{repo: j.Repo}, s: s}
 	x.N = 8
 	snap := Snapshot{8, head, base, "feat", "main", j.Repo, true}
+	pending := func() {
+		y := x
+		y.Kind, y.Tries, y.Snapshot = "pending", 1, snap
+		must(t, y.row(`select id from jobs where kind='pending' and num=8 and state='waiting'`).Scan(&y.ID))
+		must(t, y.run())
+		must(t, y.row(`select payload from jobs where id=$1`, y.ID).Scan(&y.Payload))
+		must(t, y.run())
+		must(t, y.exec(`update jobs set state='done' where id=$1`, y.ID))
+	}
 	must(t, x.reset(PR{}, snap))
+	pending()
 	must(t, x.status(snap, "OK"))
 	x.Command = Command{"alice", "break-glass", head, "candidate", "incident"}
 	x.Kind = "command"
@@ -569,6 +582,8 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 	x.Kind = "invalidate"
 	must(t, x.row(`select id from jobs where kind='invalidate'`).Scan(&x.ID))
 	must(t, x.run()) // already ready again
+	must(t, x.exec(`update jobs set state='done' where id=$1`, x.ID))
+	pending()
 	a, e = x.load(8)
 	must(t, e)
 	if a.Status != "review" || a.Hot || a.Skip != "" {
@@ -640,7 +655,9 @@ func testAppJob(t *testing.T, s *Service, j Job) {
 				if r.Method != "POST" || !strings.Contains(string(b), head) || !strings.Contains(string(b), "in_progress") {
 					t.Fatal(string(b))
 				}
-				body = `{"id":876}`
+				var run checkRun
+				must(t, json.Unmarshal(b, &run))
+				body = fmt.Sprintf(`{"id":876,"name":"doov/review","status":"in_progress","app":{"id":42},"head_sha":%q,"external_id":%q}`, head, run.External)
 				checks++
 			default:
 				t.Fatal(r.URL.Path)
@@ -649,6 +666,12 @@ func testAppJob(t *testing.T, s *Service, j Job) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	must(t, s.execute(ctx, j))
+	pending, e := s.take(ctx)
+	must(t, e)
+	if pending.Kind != "pending" || checks != 0 {
+		t.Fatal("expected durable pending job before POST", pending)
+	}
+	must(t, s.execute(ctx, pending))
 	var status string
 	must(t, s.db.QueryRow(ctx, `select status from prs where num=2 and check_id=876`).Scan(&status))
 	if checks != 1 || status != "review" {

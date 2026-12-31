@@ -146,29 +146,32 @@ func (g github) authorized(ctx context.Context, user string) (bool, error) {
 	e := g.call(ctx, "GET", "/collaborators/"+url.PathEscape(user)+"/permission", nil, &r)
 	return r.Permission == "admin" || r.Role == "maintain" || r.Permission == "maintain", e
 }
-func (g github) check(ctx context.Context, h string, id int64, status, text string) (int64, error) {
-	payload := object{"name": "doov/review", "status": "in_progress"}
-	path, method := "/check-runs", "POST"
-	if id == 0 {
-		payload["head_sha"] = h
-	} else {
-		path += fmt.Sprintf("/%d", id)
-		method = "PATCH"
+func (g github) createReview(ctx context.Context, head, external string) (checkRun, error) {
+	var r checkRun
+	e := g.call(ctx, "POST", "/check-runs", object{"name": "doov/review", "status": "in_progress",
+		"head_sha": head, "external_id": external}, &r)
+	return r, e
+}
+
+func (t *task) complete(head string, id int64, status, text string) error {
+	if id <= 0 {
+		return errors.New("missing check id")
 	}
-	if status != "" {
-		payload["status"] = "completed"
-		payload["conclusion"] = "failure"
-		if status == "OK" {
-			payload["conclusion"] = "success"
-		}
-		payload["output"] = object{"title": status, "summary": text}
+	conclusion := "failure"
+	if status == "OK" {
+		conclusion = "success"
 	}
-	var r struct{ ID int64 }
-	e := g.call(ctx, method, path, payload, &r)
-	if e == nil && (r.ID <= 0 || id != 0 && r.ID != id) {
-		e = errors.New("missing check id")
+	var r checkRun
+	e := t.gh.call(t.Context, "PATCH", fmt.Sprintf("/check-runs/%d", id), object{"name": "doov/review", "status": "completed",
+		"conclusion": conclusion, "output": object{"title": status, "summary": text}}, &r)
+	if e != nil {
+		return e
 	}
-	return r.ID, e
+	if r.ID != id || r.Name != "doov/review" || fmt.Sprint(r.App.ID) != t.s.app || r.Head != head ||
+		r.Status != "completed" || r.Conclusion != conclusion {
+		return errors.New("unexpected check completion")
+	}
+	return nil
 }
 
 // Reconcile only Doov labels; never replace unrelated labels.
@@ -194,6 +197,22 @@ type checkRun struct {
 	Name, Status, Conclusion string
 	App                      struct{ ID int64 }
 	Head                     string `json:"head_sha"`
+	External                 string `json:"external_id"`
+}
+
+// The latest list must identify exactly one review by our app on this SHA.
+func latestReview(runs []checkRun, app, head string) (checkRun, bool) {
+	var found checkRun
+	for _, r := range runs {
+		if r.Name != "doov/review" || fmt.Sprint(r.App.ID) != app {
+			continue
+		}
+		if found.ID != 0 || r.ID <= 0 || r.Head != head {
+			return checkRun{}, false
+		}
+		found = r
+	}
+	return found, found.ID > 0
 }
 
 func evaluate(h string, required []Gate, runs []checkRun) string {
