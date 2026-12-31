@@ -146,6 +146,22 @@ Only model jobs can overlap within a repository. Each gets a private checkout an
 
 Use identical versions, limits and trusted policies on all replicas sharing a jobs table. Each process starts `workers` worker loops. PostgreSQL serializes only admission with a transaction advisory lock and counts running claims across replicas in a fresh READ COMMITTED statement. Different databases/schemas have independent limits. Each running job holds a connection for its transaction; the default pool is raised to at least `workers + 4` per process. An explicit `pool_max_conns` below that fails startup. Provision the database for the combined pools, and keep idle-in-transaction timeouts above the maximum job duration.
 
+### Planned stops and interruption recovery
+
+Pause webhook traffic and let the queue settle **before** an upgrade. Check delayed work and outstanding writes too:
+
+```sql
+select id,repo,num,kind,state,tries,due,lease
+from jobs where state <> 'done' order by due,id;
+select id,repo,state from candidates where state in ('building','testing');
+```
+
+Send SIGTERM or SIGINT to the app first. New requests (including `/health` and webhooks) receive 503 during drain. Inventory and new claims stop. Already claimed jobs have up to 45 seconds to finish within their normal deadlines. The app then cancels remaining work, allows 20 seconds for cleanup and up to 10 seconds for HTTP shutdown. Allow the full 90-second Compose stop grace. Check for `app drained`, process exit and no surviving agents. Redeliver failed or missed events after readiness returns.
+
+On cancellation the worker rolls back and tries to return **only its own running claim** to waiting, refunding that attempt. A completed transaction stays committed. Dispatch markers and write authorizations survive. If bookkeeping fails or the process dies, wait for normal lease recovery; a crash on the last attempt can leave a dead job. Never bulk reset leases or delete jobs. Inspect dead jobs and reconcile external state as below. Model calls can repeat after interruption.
+
+With the private runner configured, a failed broker health probe pauses new claims. A disconnect, busy response or unavailable broker during inference defers the job for 10 seconds without spending a review attempt. Investigate repeated `broker unavailable` errors even if readiness recovers. Ordinary job failures keep the existing retry limits.
+
 ## Queue and operations
 
 Claims use `FOR UPDATE SKIP LOCKED` and a lease of `timeout_seconds + 30` seconds. Execution locks the row, checks the attempt and start time, and requires a full job timeout remaining before starting. Recovery skips locked executions. A crashed worker's slot may remain occupied until lease expiry.

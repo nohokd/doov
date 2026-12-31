@@ -18,6 +18,7 @@ import (
 )
 
 var runnerFailure = errors.New("private runner unavailable or job failed")
+var runnerOffline = errors.New("private runner disconnected or busy")
 
 func (c Config) inferenceTimeout() time.Duration {
 	return time.Duration(c.Timeout*8/10) * time.Second
@@ -80,14 +81,23 @@ func (c runnerClient) runnerRequest(ctx context.Context, model string, body io.R
 	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
+		if ctx.Err() == nil {
+			return nil, runnerOffline
+		}
 		return nil, runnerFailure
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 503 || resp.StatusCode == 429 {
+		return nil, runnerOffline
+	}
 	if resp.StatusCode != 200 || resp.Header.Get("Doov-Policy") != c.runnerPolicy() {
 		return nil, runnerFailure
 	}
 	var out bounded
-	if _, err = io.Copy(&out, resp.Body); err != nil || ctx.Err() != nil {
+	if _, err = io.Copy(&out, resp.Body); errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, runnerOffline
+	}
+	if err != nil || ctx.Err() != nil {
 		return nil, runnerFailure
 	}
 	return out.buf.Bytes(), nil
@@ -116,7 +126,11 @@ func (c runnerClient) runRemote(ctx context.Context, model, prompt, src, base st
 	data, err := c.runnerRequest(ctx, model, r)
 	cancel()
 	r.Close()
-	if e := <-done; e != nil || err != nil {
+	e := <-done
+	if err == runnerOffline && (e == nil || errors.Is(e, io.ErrClosedPipe) || errors.Is(e, context.Canceled)) {
+		return nil, err
+	}
+	if e != nil || err != nil {
 		return nil, runnerFailure
 	}
 	return data, nil
@@ -170,7 +184,11 @@ func (s *runnerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := s.job(ctx, model, r.Body)
-	if err != nil || ctx.Err() != nil || s.failed.Load() {
+	if s.failed.Load() || r.Context().Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil || ctx.Err() != nil {
 		w.WriteHeader(500)
 		return
 	}

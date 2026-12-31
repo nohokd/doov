@@ -25,7 +25,7 @@ services:
       agent:
         condition: service_completed_successfully
     restart: unless-stopped
-    stop_grace_period: 60s
+    stop_grace_period: 105s
     environment:
       DOOV_RUNNER_IMAGE: doov-agent-${DOOV_INSTANCE:?set a unique instance slug}:unified
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -58,6 +58,7 @@ services:
       broker:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 90s
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     expose: ["8080"]
