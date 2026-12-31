@@ -266,6 +266,8 @@ A separate read-only GitHub token initially reads all open and unmerged closed P
 
 The summary counts GitHub `merged_at` timestamps in the last 24 hours across the selected inventory, including merges outside Doov and independent of the ten-row list. Check inventory freshness first. Jobs due includes blocked waiting jobs; oldest due is their earliest scheduled time. Future polls and backoffs are delayed. Running claims occupy active slots until released or recovered; review includes verification, repair includes conflict resolution. Counts follow the repository filter; slot limits are shared across all repositories.
 
+**Doov instance** covers all repositories, even when a repository is selected. The broker samples running containers about every 12 seconds while the dashboard is in use. Memory follows Linux `docker stats` (usage less inactive file cache) for the Compose app, broker and this instance’s running worker containers. The container count can differ from occupied job slots. A dash means unavailable; partial samples omit the total, and a failed refresh marks the last sample stale for up to a minute. Direct mode has no broker metrics.
+
 ## MCP (optional)
 
 Set a separate random `MCP_ACCESS_KEY` (for example `openssl rand -hex 32`) in the service environment. The same Doov process serves stateless Streamable HTTP at `/mcp`. Use HTTPS, with the reverse proxy preserving the public Host header. Every request, including discovery, must carry `Authorization: Bearer <MCP_ACCESS_KEY>`. This is a static key, not OAuth; clients must support custom authorization headers. Do not put keys in URLs, commit them, or log headers. Restart after rotating the key. Unset it to disable the endpoint.

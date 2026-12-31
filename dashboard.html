@@ -1,22 +1,174 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Doov · Control room</title><link rel="stylesheet" href="/dashboard/ui.css"><script src="/dashboard/ui.js" defer></script></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Doov · Control room</title>
+  <link rel="stylesheet" href="/dashboard/ui.css">
+  <script src="/dashboard/ui.js" defer></script>
+</head>
 <body>
-<header><div class="brand"><span class="logo">D</span> DOOV <span class="muted">/ Control room</span></div><div class="header-right"><span id="connection" class="pill">Connecting…</span><form method="post" action="/dashboard/logout"><button class="secondary">Sign out</button></form></div></header>
-<main>
-<section class="intro"><div><p class="eyebrow">THE MOAT / LIVE OPERATIONS</p><h1>Pull request control room</h1><p class="muted">Review, repair and merge activity across your repositories.</p></div><label class="filter">Repository<select id="repo"><option value="">All repositories</option></select></label></section>
-<div id="inventory" class="notice" role="status">Waiting for repository inventory…</div>
-<section class="stats" aria-label="Summary">
-<article><p>Non-merged PRs</p><strong id="pr-count">—</strong><p id="activity-counts"></p></article>
-<article><p>GitHub merges · last 24h</p><strong id="merged-count">—</strong></article>
-<article><p>Jobs due</p><strong id="due">—</strong><p id="backlog"></p></article>
-<article><p>Active slots / shared limits</p><strong id="active">—</strong><p id="classes"></p></article>
-</section>
-<section class="panel"><div class="section-title"><div><h2>Pull requests</h2><p>All open and unmerged closed PRs.</p></div><div class="pagination" id="prs-pager"><button data-page="prs" data-delta="-1">←</button><span></span><button data-page="prs" data-delta="1">→</button></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Repair rounds</th><th>Updated</th></tr></thead><tbody id="prs"></tbody></table></div></section>
-<section class="panel"><div class="section-title"><div><h2>Recently merged</h2><p>At most 10 merged PRs in the past seven days, newest first.</p></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Merged</th></tr></thead><tbody id="merged"></tbody></table></div></section>
-<section class="panel"><div class="section-title"><div><h2>Run logs</h2><p>Reviews, repairs, challenges, queue decisions and escalations.</p></div><div class="pagination" id="runs-pager"><button data-page="runs" data-delta="-1">←</button><span></span><button data-page="runs" data-delta="1">→</button></div></div><div id="runs" class="logs"></div></section>
-<section class="panel"><div class="section-title"><div><h2>Background jobs</h2><p>Waiting, running, completed and failed work.</p></div><div class="pagination" id="jobs-pager"><button data-page="jobs" data-delta="-1">←</button><span></span><button data-page="jobs" data-delta="1">→</button></div></div><div class="table-wrap"><table><thead><tr><th>Job</th><th>State</th><th>Attempts</th><th>Due</th><th>Error</th></tr></thead><tbody id="jobs"></tbody></table></div></section>
-<footer>Read-only · Doov's engine remains the sole merge authority.</footer>
-</main>
-</body></html>
+  <svg width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="pull" viewBox="0 0 24 24">
+      <circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/>
+      <path d="M5 8v8m14 0V9a4 4 0 0 0-4-4h-3m3-3-3 3 3 3"/>
+    </symbol>
+    <symbol id="merge" viewBox="0 0 24 24">
+      <circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="19" cy="16" r="2.5"/>
+      <path d="M6 8v8m0-9a10 10 0 0 0 10 9"/>
+    </symbol>
+    <symbol id="layers" viewBox="0 0 24 24">
+      <path d="m12 2 10 5-10 5L2 7zm-10 10 10 5 10-5M2 17l10 5 10-5"/>
+    </symbol>
+    <symbol id="back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  </svg>
+  <header>
+    <div class="topbar">
+      <a class="brand" href="#overview" aria-label="Doov overview">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 2h6v5h5V2h6v5h5V2h6v16l-4 7-10 6-10-6-4-7zm8 11v5l2 3 4 2.5 4-2.5 2-3v-5z" fill-rule="evenodd"/></svg>
+        DOOV
+      </a>
+      <nav aria-label="Dashboard sections">
+        <a href="#requests">Pull requests</a>
+        <a href="#recent">Merged</a>
+        <a href="#logs">Run logs</a>
+        <a href="#queue">Jobs</a>
+      </nav>
+      <div role="status"><span id="connection" class="pill">Connecting…</span></div>
+      <form method="post" action="/dashboard/logout">
+        <button class="logout">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg>
+          Sign out
+        </button>
+      </form>
+    </div>
+  </header>
+  <main id="overview">
+    <div class="overview-grid">
+      <div class="intro">
+        <h1>Pull request control room</h1>
+        <div class="inventory">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 0 1 15-6l3 3m0-5v5h-5m5 5a9 9 0 0 1-15 6l-3-3m0 5v-5h5"/></svg>
+          <div id="inventory" role="status">Waiting for repository inventory…</div>
+        </div>
+        <div class="field filter">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18V5a2 2 0 0 1 2-2h12v18H7a2.5 2.5 0 0 1 0-5h12M10 7h5"/></svg>
+          <select id="repo" aria-label="Repository"><option value="">All repositories</option></select>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </div>
+      </div>
+      <section class="stats" aria-label="Summary">
+        <article>
+          <h2><svg aria-hidden="true"><use href="#pull"/></svg>Unmerged PRs</h2>
+          <strong id="pr-count">—</strong>
+          <p id="activity-counts"></p>
+        </article>
+        <article>
+          <h2><svg class="blue" aria-hidden="true"><use href="#merge"/></svg>GitHub merges</h2>
+          <strong id="merged-count">—</strong>
+          <p>Last 24 hours</p>
+        </article>
+        <article>
+          <h2><svg class="amber" aria-hidden="true"><use href="#layers"/></svg>Jobs due</h2>
+          <strong id="due">—</strong>
+          <p id="backlog"></p>
+        </article>
+        <article>
+          <h2>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg>
+            Shared slots in use
+          </h2>
+          <div class="capacity">
+            <strong id="active">—</strong>
+            <div id="meter" aria-hidden="true"></div>
+          </div>
+          <p id="classes"></p>
+        </article>
+      </section>
+      <div class="crest">
+        <img src="/dashboard/mascot.png" alt="Doov, the knight crocodile" width="1254" height="1254">
+      </div>
+    </div>
+
+    <section class="panel resources" aria-labelledby="resource-title">
+      <div>
+        <h2 id="resource-title">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+          Doov instance
+        </h2>
+        <p>All repositories · <span id="resource-status">Loading…</span></p>
+      </div>
+      <div>
+        <h3>Memory <strong id="memory">—</strong></h3>
+        <p class="breakdown">
+          <span>App <b id="app-memory">—</b></span>
+          <span>Broker <b id="broker-memory">—</b></span>
+          <span>Workers <b id="worker-memory">—</b></span>
+        </p>
+      </div>
+      <h3>
+        <svg class="amber" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 10 9-5m-9 5L3 7m9 5v10"/></svg>
+        Running worker containers <strong id="running-workers">—</strong>
+      </h3>
+    </section>
+
+    <section class="panel" id="requests" aria-labelledby="requests-title">
+      <div class="section-title">
+        <h2 id="requests-title"><svg aria-hidden="true"><use href="#pull"/></svg>Pull requests</h2>
+        <p>Open and unmerged closed PRs</p>
+        <div class="pagination" id="prs-pager">
+          <button data-page="prs" data-delta="-1" aria-label="Previous pull requests" disabled><svg aria-hidden="true"><use href="#back"/></svg></button>
+          <span></span>
+          <button data-page="prs" data-delta="1" aria-label="Next pull requests" disabled><svg aria-hidden="true"><use href="#next"/></svg></button>
+        </div>
+      </div>
+      <table aria-labelledby="requests-title">
+        <thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Repair rounds</th><th>Updated</th></tr></thead>
+        <tbody id="prs"></tbody>
+      </table>
+    </section>
+
+    <section class="panel" id="recent" aria-labelledby="recent-title">
+      <div class="section-title">
+        <h2 id="recent-title"><svg class="blue" aria-hidden="true"><use href="#merge"/></svg>Recently merged</h2>
+        <p>Up to 10 merges in the last 7 days, newest first</p>
+      </div>
+      <table aria-labelledby="recent-title">
+        <thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Merged</th></tr></thead>
+        <tbody id="merged"></tbody>
+      </table>
+    </section>
+
+    <section class="panel" id="logs" aria-labelledby="logs-title">
+      <div class="section-title">
+        <h2 id="logs-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h8"/></svg>Run logs</h2>
+        <p>Reviews, repairs, challenges, queue decisions and escalations</p>
+        <div class="pagination" id="runs-pager">
+          <button data-page="runs" data-delta="-1" aria-label="Previous runs" disabled><svg aria-hidden="true"><use href="#back"/></svg></button>
+          <span></span>
+          <button data-page="runs" data-delta="1" aria-label="Next runs" disabled><svg aria-hidden="true"><use href="#next"/></svg></button>
+        </div>
+      </div>
+      <div id="runs" class="logs"></div>
+    </section>
+
+    <section class="panel" id="queue" aria-labelledby="queue-title">
+      <div class="section-title">
+        <h2 id="queue-title"><svg class="amber" aria-hidden="true"><use href="#layers"/></svg>Background jobs</h2>
+        <p>Waiting, running, completed and failed work</p>
+        <div class="pagination" id="jobs-pager">
+          <button data-page="jobs" data-delta="-1" aria-label="Previous jobs" disabled><svg aria-hidden="true"><use href="#back"/></svg></button>
+          <span></span>
+          <button data-page="jobs" data-delta="1" aria-label="Next jobs" disabled><svg aria-hidden="true"><use href="#next"/></svg></button>
+        </div>
+      </div>
+      <table aria-labelledby="queue-title">
+        <thead><tr><th>Job</th><th>State</th><th>Attempts</th><th>Due</th><th>Error</th></tr></thead>
+        <tbody id="jobs"></tbody>
+      </table>
+    </section>
+    <footer>Read-only · Doov’s engine remains the sole merge authority.</footer>
+  </main>
+</body>
+</html>

@@ -53,7 +53,7 @@ func (c Config) runner() runnerClient {
 
 // No proxy, TCP fallback, redirects or reused connections. The policy check
 // applies to every request, including after either process has restarted.
-func (c runnerClient) runnerRequest(ctx context.Context, model string, body io.Reader) ([]byte, error) {
+func (c runnerClient) runnerRequest(ctx context.Context, path, model string, body io.Reader) ([]byte, error) {
 	if c.dial == nil {
 		return nil, runnerFailure
 	}
@@ -61,9 +61,11 @@ func (c runnerClient) runnerRequest(ctx context.Context, model string, body io.R
 		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 4096,
 		DialContext: c.dial,
 	}
-	method, path := http.MethodGet, "/health"
-	if body != nil {
-		method, path = http.MethodPost, "/run"
+	method := http.MethodGet
+	if body != nil && path == "/run" {
+		method = http.MethodPost
+	} else if body != nil || path != "/health" && path != "/resources" {
+		return nil, runnerFailure
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://runner"+path, body)
 	if err != nil {
@@ -93,6 +95,9 @@ func (c runnerClient) runnerRequest(ctx context.Context, model string, body io.R
 	if resp.StatusCode != 200 || resp.Header.Get("Doov-Policy") != c.runnerPolicy() {
 		return nil, runnerFailure
 	}
+	if path == "/resources" && (resp.ContentLength <= 0 || resp.ContentLength > 1024 || resp.Header.Get("Content-Type") != "application/json") {
+		return nil, runnerFailure
+	}
 	var out bounded
 	if _, err = io.Copy(&out, resp.Body); errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, runnerOffline
@@ -106,7 +111,7 @@ func (c runnerClient) runnerRequest(ctx context.Context, model string, body io.R
 func (c runnerClient) runnerHealth(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	data, err := c.runnerRequest(ctx, "", nil)
+	data, err := c.runnerRequest(ctx, "/health", "", nil)
 	if err != nil || string(data) != "ready" {
 		return runnerFailure
 	}
@@ -123,7 +128,7 @@ func (c runnerClient) runRemote(ctx context.Context, model, prompt, src, base st
 		w.CloseWithError(err)
 		done <- err
 	}()
-	data, err := c.runnerRequest(ctx, model, r)
+	data, err := c.runnerRequest(ctx, "/run", model, r)
 	cancel()
 	r.Close()
 	e := <-done
@@ -140,6 +145,7 @@ type runnerServer struct {
 	config  Config
 	slots   chan struct{}
 	failed  atomic.Bool
+	probe   resourceProbe
 	docker  *jobDocker
 	gateway func(context.Context, string, string) (*providerSocket, error)
 }
@@ -153,6 +159,10 @@ func (s *runnerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.RequestURI == "/health" && r.ContentLength == 0 {
 		w.Header().Set("Doov-Policy", policy)
 		io.WriteString(w, "ready")
+		return
+	}
+	if r.Method == "GET" && r.RequestURI == "/resources" && r.ContentLength == 0 {
+		s.serveResources(w, r, policy)
 		return
 	}
 	for _, name := range []string{"Doov-Model", "Doov-Deadline", "Content-Type"} {

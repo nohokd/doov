@@ -7,5 +7,6 @@
 !dashboard.html
 !dashboard.js
 !dashboard.css
+!docs/mascot.png
 !agent.sh
 !cmd/relay/main.go
