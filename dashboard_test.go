@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,31 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func TestDashboardDockerBuildContext(t *testing.T) {
+	data, err := os.ReadFile(".dockerignore")
+	must(t, err)
+	var rules []string
+	for line := range strings.Lines(string(data)) {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			rules = append(rules, line)
+		}
+	}
+	if len(rules) == 0 || rules[0] != "*" {
+		t.Fatal(".dockerignore must deny all files by default")
+	}
+	// Require exact exceptions so secrets and unrelated files stay excluded.
+	want := []string{
+		"!*.go", "!go.mod", "!go.sum", "!doov.yaml", "!schema.sql", "!agent.sh",
+		"!dashboard.html", "!dashboard.js", "!dashboard.css",
+	}
+	got := rules[1:]
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf(".dockerignore exceptions = %v, want %v", got, want)
+	}
+}
 
 func TestDashboardAuth(t *testing.T) {
 	key := strings.Repeat("k", 32)
