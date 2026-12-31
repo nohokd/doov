@@ -148,7 +148,7 @@ second line') ;;
   fail) echo "$key" >&2; exit 1 ;;
   *) exit 1 ;;
 esac
-printf '{"type":"text","part":{"text":"%s"}}\n{"type":"step_finish"}\n' "$result"
+printf '{"type":"step_start","part":{"type":"step-start"}}\n{"type":"text","part":{"type":"text","text":"%s"}}\n{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}\n' "$result"
 `
 	dir := t.TempDir()
 	must(t, os.WriteFile(dir+"/docker", []byte(docker), 0700))

@@ -126,10 +126,12 @@ func config(data []byte) (Config, error) {
 type Service struct {
 	Config
 	runnerClient *runnerClient
-	db           *pgxpool.Pool
-	secret       []byte
-	key          *rsa.PrivateKey
-	app          string
+	// Tests only: resolve a configured repository to a local bare repository.
+	testRemote func(repo string) string
+	db         *pgxpool.Pool
+	secret     []byte
+	key        *rsa.PrivateKey
+	app        string
 }
 
 //go:embed schema.sql

@@ -113,8 +113,9 @@ func TestReview(t *testing.T) {
 	}
 }
 func TestRuntime(t *testing.T) {
-	text, u, e := events([]byte(`{"type":"text","part":{"text":"{}"}}
-{"type":"step_finish","part":{"cost":0.25,"tokens":{"input":10}}}`))
+	text, u, e := events([]byte(`{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{}"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"stop","cost":0.25,"tokens":{"input":10}}}`))
 	must(t, e)
 	if text != "{}" || len(u) != 1 || u[0].Cost != 0.25 || len(u[0].Tokens) == 0 {
 		t.Fatal(text, u)
