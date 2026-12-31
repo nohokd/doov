@@ -115,7 +115,7 @@ case "$*" in
      fail) echo synthetic-a >&2; exit 1;;
      *) exit 1;;
    esac
-   printf '{"type":"text","part":{"text":"%s"}}\n{"type":"step_finish"}\n' "$result";;
+   printf '{"type":"step_start","part":{"type":"step-start"}}\n{"type":"text","part":{"type":"text","text":"%s"}}\n{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}\n' "$result";;
  'ps -aq --no-trunc --filter label=io.doov.runner=project_jobs'*)
    if test -f "$dir/container"; then cat "$dir/container"; fi;;
  'rm -f MOCK') rm -f "$dir/container";;

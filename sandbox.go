@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"io/fs"
@@ -83,39 +84,89 @@ type Usage struct {
 }
 
 func events(data []byte) (string, []Usage, error) {
-	var text strings.Builder
+	const (
+		initial = iota
+		wantStart
+		inStep
+		done
+	)
+	state := initial
+	var session, message, text string
+	var tool, multiple bool
 	var usage []Usage
-	complete := false
 	scan := bufio.NewScanner(bytes.NewReader(data))
 	scan.Buffer(nil, 4<<20)
 	for scan.Scan() {
 		var ev struct {
-			Type string
-			Part struct {
-				Text, Reason string
+			Type, SessionID string
+			Error           json.RawMessage
+			Part            struct {
+				Type, SessionID, MessageID, Text, Reason string
+				State                                    struct{ Status string }
 				Usage
 			}
 		}
-		if e := json.Unmarshal(scan.Bytes(), &ev); e != nil {
-			return "", nil, e
+		// Reject duplicate fields (including aliases), invalid UTF-8 and
+		// malformed lines without returning any CLI diagnostics.
+		if state == done || jsonv2.Unmarshal(scan.Bytes(), &ev, jsonv2.MatchCaseInsensitiveNames(true)) != nil || ev.Error != nil {
+			return "", usage, invalid
+		}
+		p := ev.Part
+		if ev.SessionID != "" && p.SessionID != "" && ev.SessionID != p.SessionID {
+			return "", usage, invalid
+		}
+		id := ev.SessionID
+		if id == "" {
+			id = p.SessionID
+		}
+		if state == initial || state == wantStart {
+			if ev.Type != "step_start" || p.Type != "step-start" || state == wantStart && id != session {
+				return "", usage, invalid
+			}
+			session, message = id, p.MessageID
+			state, text, tool, multiple = inStep, "", false, false
+			continue
+		}
+		if id != session || p.MessageID != message {
+			return "", usage, invalid
 		}
 		switch ev.Type {
-		case "error", "session.error", "":
-			return "", nil, errors.New("agent error")
-		case "step_start":
-			complete = false
+		case "reasoning":
+			if p.Type != "reasoning" {
+				return "", usage, invalid
+			}
+		case "tool_use":
+			if p.Type != "tool" || p.State.Status != "completed" {
+				return "", usage, invalid
+			}
+			tool = true
 		case "text":
-			complete = false
-			text.WriteString(ev.Part.Text)
+			if p.Type != "text" || strings.TrimSpace(p.Text) == "" {
+				return "", usage, invalid
+			}
+			multiple = text != ""
+			text = p.Text
 		case "step_finish":
-			complete = ev.Part.Reason == "" || ev.Part.Reason == "stop"
-			usage = append(usage, ev.Part.Usage)
+			if p.Type != "step-finish" {
+				return "", usage, invalid
+			}
+			usage = append(usage, p.Usage)
+			switch {
+			case p.Reason == "tool-calls" && tool:
+				state = wantStart // discard this step's commentary
+			case p.Reason == "stop" && !tool && text != "" && !multiple:
+				state = done
+			default:
+				return "", usage, invalid
+			}
+		default: // includes error and session.error
+			return "", usage, invalid
 		}
 	}
-	if !complete || text.Len() == 0 || scan.Err() != nil {
-		return "", nil, invalid
+	if state != done || scan.Err() != nil {
+		return "", usage, invalid
 	}
-	return text.String(), usage, nil
+	return text, usage, nil
 }
 func restrictedArgs(name, network, uid string) []string {
 	return []string{"--name", name, "--pull=never", "--rm", "-i", "--network=" + network,
