@@ -10,10 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -259,13 +263,12 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
 	if e = s.openDB(ctx, os.Getenv("DATABASE_URL")); e != nil {
 		log.Fatal(e)
 	}
-	for range c.Workers {
-		go s.worker(ctx)
-	}
+	defer s.db.Close()
 	mux := http.NewServeMux()
 	if dashboardKey != "" {
 		d, err := newDashboard(&s, dashboardKey)
@@ -281,15 +284,74 @@ func main() {
 		}
 		mux.Handle("/mcp", h)
 	}
-	if dashboardKey != "" || mcpKey != "" {
-		go s.inventoryLoop(ctx)
+	ln, e := net.Listen("tcp", ":8080")
+	if e != nil {
+		log.Fatal(e)
 	}
+	if e = s.serveApp(ctx, ln, mux, dashboardKey != "" || mcpKey != "", drainTime); e != nil {
+		log.Fatal(e)
+	}
+}
+
+const drainTime = 45 * time.Second
+
+func (s *Service) serveApp(parent context.Context, ln net.Listener, mux *http.ServeMux, inventory bool, grace time.Duration) error {
+	admit, stop := context.WithCancel(parent)
+	defer stop()
+	work, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	mux.HandleFunc("POST /webhook", s.webhook)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		if s.db.Ping(r.Context()) != nil || s.runnerClient != nil && s.runnerClient.runnerHealth(r.Context()) != nil {
+		if s.db.Ping(r.Context()) != nil || s.runnerClient != nil && s.runnerClient.runnerHealth(r.Context()) != nil || admit.Err() != nil {
 			w.WriteHeader(503)
 		}
 	})
-	server := http.Server{Addr: ":8080", Handler: mux, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute}
-	log.Fatal(server.ListenAndServe())
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if admit.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	server := http.Server{Handler: handler, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute,
+		BaseContext: func(net.Listener) context.Context { return work }}
+	var workers sync.WaitGroup
+	if inventory {
+		workers.Go(func() { s.inventoryLoop(admit) })
+	}
+	for range s.Workers {
+		workers.Go(func() { s.worker(admit, work) })
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- server.Serve(ln)
+		stop() // listener failure also stops admission
+	}()
+	<-admit.Done()
+	log.Print("app draining")
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		log.Print("drain deadline reached; cancelling jobs")
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			server.Close()
+			return errors.New("worker cleanup timed out; check leases")
+		}
+	}
+	shutdown, finish := context.WithTimeout(context.Background(), 10*time.Second)
+	defer finish()
+	if err := server.Shutdown(shutdown); err != nil {
+		server.Close()
+		return err
+	}
+	if err := <-served; err != http.ErrServerClosed {
+		return err
+	}
+	log.Print("app drained")
+	return nil
 }

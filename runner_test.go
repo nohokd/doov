@@ -176,6 +176,11 @@ func TestRunnerCreatedAgentIdentity(t *testing.T) {
 }
 
 func serveMock(t *testing.T) (runnerClient, *jobDocker, string) {
+	c, d, bin, _ := startMockBroker(t, drainTime)
+	return c, d, bin
+}
+
+func startMockBroker(t *testing.T, grace time.Duration) (runnerClient, *jobDocker, string, context.CancelFunc) {
 	t.Helper()
 	d, bin := mockDocker(t)
 	c := runnerConfig(t)
@@ -206,7 +211,7 @@ func serveMock(t *testing.T) (runnerClient, *jobDocker, string) {
 	must(t, err)
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- s.serve(ctx, ln) }()
+	go func() { done <- s.serve(ctx, ln, grace) }()
 	t.Cleanup(func() {
 		stop()
 		must(t, <-done)
@@ -217,7 +222,7 @@ func serveMock(t *testing.T) (runnerClient, *jobDocker, string) {
 		}
 	})
 	must(t, client.runnerHealth(ctx))
-	return client, d, bin
+	return client, d, bin, stop
 }
 
 func TestRunnerRequests(t *testing.T) {
@@ -257,7 +262,7 @@ func TestRunnerRequests(t *testing.T) {
 		t.Fatal(string(log))
 	}
 	must(t, os.WriteFile(bin+"/broken", nil, 0600))
-	if _, err := c.runRemote(ctx, openModel, "prompt", dir, dir); err == nil || c.runnerHealth(ctx) == nil {
+	if _, err := c.runRemote(ctx, openModel, "prompt", dir, dir); !errors.Is(err, runnerOffline) || c.runnerHealth(ctx) == nil {
 		t.Fatal("creation failure did not disable runner")
 	}
 }
@@ -335,7 +340,12 @@ func TestRunnerInference(t *testing.T) {
 }
 
 func TestRunnerCancel(t *testing.T) {
-	c, _, bin := serveMock(t)
+	t.Run("client", func(t *testing.T) { cancelRunner(t, false) })
+	t.Run("broker", func(t *testing.T) { cancelRunner(t, true) })
+}
+
+func cancelRunner(t *testing.T, broker bool) {
+	c, _, bin, stop := startMockBroker(t, 250*time.Millisecond)
 	must(t, syscall.Mkfifo(bin+"/sync", 0600))
 	syncFile, err := os.OpenFile(bin+"/sync", os.O_RDWR|syscall.O_NONBLOCK, 0)
 	must(t, err)
@@ -351,9 +361,20 @@ func TestRunnerCancel(t *testing.T) {
 	if _, err = c.runRemote(ctx, goModel, "prompt", dir, dir); err == nil {
 		t.Fatal("exceeded global slots")
 	}
-	cancel()
-	if <-done == nil {
-		t.Fatal("cancelled request succeeded")
+	if broker {
+		start := time.Now()
+		stop()
+		if err := <-done; !errors.Is(err, runnerOffline) || time.Since(start) < 250*time.Millisecond {
+			t.Fatal("broker did not drain before disconnecting", err)
+		}
+		if c.runnerHealth(ctx) == nil {
+			t.Fatal("broker still serving")
+		}
+	} else {
+		cancel()
+		if <-done == nil {
+			t.Fatal("cancelled request succeeded")
+		}
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {

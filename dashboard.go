@@ -279,6 +279,9 @@ func (s *Service) syncRepo(ctx context.Context, repo string) error {
 func (s *Service) inventoryLoop(ctx context.Context) {
 	for {
 		for repo := range s.Repos {
+			if ctx.Err() != nil {
+				return
+			}
 			refresh, cancel := context.WithTimeout(ctx, 90*time.Second)
 			e := s.syncRepo(refresh, repo)
 			cancel()
