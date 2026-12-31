@@ -150,6 +150,7 @@ type Payload struct {
 	Command  Command
 	Snapshot Snapshot
 	Answers  []Answer
+	Write    *candidateWrite `json:",omitempty"`
 }
 
 func enqueue(ctx context.Context, tx pgx.Tx, repo string, n int, kind, key string, p Payload) error {
@@ -179,6 +180,10 @@ const claim = `with active as materialized (
 ), available as (
  select j.id from jobs j left join first_control c on c.repo=j.repo
  where j.state='waiting' and j.due<=statement_timestamp() and j.repo is not null
+ -- Reconcile a possible push before even a sync can invalidate its evidence.
+ -- An exhausted write holds this repository for operator inspection.
+ and not exists (select from jobs w where w.repo=j.repo and w.id<>j.id
+                 and w.kind in ('create','advance') and w.state<>'done')
  and (select count(*) from active) < $2
  and case
    when j.kind in ('review','verify') then (select count(*) from active where kind in ('review','verify')) < $3
@@ -263,9 +268,9 @@ func (s *Service) worker(ctx context.Context) {
 }
 func (s *Service) retry(ctx context.Context, j Job, cause error) error {
 	// A successful queue poll resets tries, so also fence by claim time.
-	_, e := s.db.Exec(ctx, `update jobs set state=case when tries>=3 then 'dead' else 'waiting' end,
+	_, e := s.db.Exec(ctx, `update jobs set state=case when tries>=3 or $5 then 'dead' else 'waiting' end,
 	 due=now()+tries*interval '10 seconds',error=$3 where id=$1 and tries=$2 and started_at=$4 and state='running'`,
-		j.ID, j.Tries, cause.Error(), j.Started)
+		j.ID, j.Tries, cause.Error(), j.Started, errors.Is(cause, unexpectedRef))
 	return e
 }
 func (s *Service) execute(parent context.Context, j Job) error {
@@ -331,9 +336,11 @@ func (t *task) run() error {
 		}
 		return t.wake()
 	case "refresh":
-		return t.exec(`insert into jobs(repo,num,kind,key,payload) select repo,num,'sync',concat('push:',num,':',$2::bigint),'{}' from prs where repo=$1 and status!='inactive' and ($3::text=$4::text or (snapshot->>'Source'=$1 and snapshot->>'Branch'=$3)) on conflict do nothing`, t.Repo, t.ID, t.Snapshot.Branch, t.Target)
+		return t.exec(`insert into jobs(repo,num,kind,key,payload) select repo,num,'sync',concat('push:',num,':',$2::bigint),'{}' from prs where repo=$1 and status not in ('inactive','merged') and ($3::text=$4::text or (snapshot->>'Source'=$1 and snapshot->>'Branch'=$3)) on conflict do nothing`, t.Repo, t.ID, t.Snapshot.Branch, t.Target)
 	case "queue":
 		return t.queue()
+	case "create", "advance":
+		return t.writeCandidate()
 	case "review", "verify", "repair", "conflict", "sync", "invalidate", "command":
 	default:
 		return fmt.Errorf("unknown job kind %q", t.Kind)
@@ -345,6 +352,11 @@ func (t *task) run() error {
 	a, e := t.load(t.N)
 	if e != nil {
 		return e
+	}
+	// Our push can enqueue both a close and a target refresh before its
+	// receipt commits. Neither should reset or re-review the merged head.
+	if a.Status == "merged" && a.Head == s.Head {
+		return nil
 	}
 	switch t.Kind {
 	case "review", "verify", "repair", "conflict":
@@ -358,7 +370,7 @@ func (t *task) run() error {
 		}
 		return t.model(a)
 	}
-	if t.Kind == "invalidate" && a.Status != "merged" {
+	if t.Kind == "invalidate" {
 		// Even a short draft/close followed by reopening the same SHA
 		// revokes the previous approval and emergency overrides.
 		a.Ready = false

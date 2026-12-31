@@ -21,6 +21,8 @@ create unique index if not exists one_branch_writer on jobs(repo,(payload #>> '{
  where state='running' and kind in ('repair','conflict');
 drop index if exists one_worker;
 create index if not exists pending on jobs(due,id) where state='waiting';
+create unique index if not exists pending_candidate_write on jobs(repo)
+ where kind in ('create','advance') and state<>'done';
 create table if not exists runs(
  id bigserial primary key,repo text,num int,head text,base text,role text,result jsonb,created timestamptz default now()
 );

@@ -23,6 +23,8 @@ DOOV_TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 -v ./...
 
 Use a disposable local database for tests. PostgreSQL tests create and drop isolated schemas. `TestPostgresWorkerMerge` drives signed webhooks, job claims and execution through review, pending and successful candidate CI, advancement and cleanup. It uses a stateful in-memory GitHub transport, a scripted runner receiving the filtered archive, and real Git pushes confined to a temporary bare repository. `TestPostgresProtectedBuild`, `TestPostgresProtectedAdvance` and `TestPostgresDirectProtectedApproval` exercise protected changes and maintainer commands. Run these as a non-root user; the normal sandbox root restriction applies.
 
+`TestPostgresMergeRecovery` discards successful local Git responses, interrupts a ref lookup and aborts PostgreSQL commits after real ref updates. It restarts with a fresh service and connection pool, expires the old claims and counts push attempts. Companion tests cover ref collisions, stale approvals, pending invalidations, CI changes and protected paths.
+
 Without `DOOV_TEST_DATABASE_URL`, the database tests skip. `TestLocalWorkerTransports` still exercises the fixtures, including a rejected stale push and a successful local update. The Git and synthetic CLI tests require neither a database nor provider credentials. The optional pinned-binary and container probes have separate prerequisites; see [provider gateway](provider-gateway.md).
 
 Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-sensitive `owner/repository`, installation ID (distinct from App ID), target and gate names. The **operator** controls this file. Unknown keys, multiple YAML documents, invalid limits, missing live sandbox configuration and merge without candidate checks are rejected. One target per repository. Restart to change policy; drain work and re-review existing heads when changing trust, gates or moving from advisory to live. Use separate databases for different environments.
@@ -165,7 +167,21 @@ Doov checks the tree delta against **each merge's first parent** during construc
 
 Before advancing, Doov refetches the candidate, verifies membership ancestry, review, gates and current snapshots. An ordinary non-force Git push checks ancestry and a trusted `pre-push` hook checks the advertised remote tip against the expected base (or PR head). Git receive-pack compares that same old object ID atomically when updating the ref. No subset of a batch is advanced separately without rebuilding it.
 
-**Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and target ref. PR/check changes after final reads remain a race; enforce exclusive target authority and restrict concurrent head updates during finalization. A crash between an external write and DB commit can leave duplicate pending checks, an orphan candidate, or an unrecorded push. Reconcile against GitHub before retrying, and monitor/replay failed webhook deliveries. Configure retention, backups and restricted database access.
+### Merge recovery
+
+The queue commits a `building` candidate and a `create` job together before publishing a temporary branch. A retry can reconstruct the same merge commits in a fresh checkout using the recorded build time. A different SHA stops the write. Once the branch is confirmed, the candidate enters `testing`. After CI and validation, the queue commits an `advance` job with the exact members, reviews, overrides and policy. These are ordinary exclusive jobs under the same worker limits.
+
+Each write reads the remote ref before pushing and again even if the push reports an error. On restart:
+
+* **Expected old value** (absent for creation, recorded base for advancement): revalidate before writing. A stale approval or pending invalidation prevents a new push.
+* **Exact intended SHA**: record the result without pushing again. An authorized advance can finish even if GitHub has already closed the PR. The merged candidate, member statuses, completed job and cleanup request commit together. Cleanup deletes only the matching temporary tip; absence already counts as success.
+* **Any other value**, including a descendant of the intended target: stop and mark the job `dead`. A failed remote lookup proves nothing and follows the normal retry limit.
+
+An unresolved `create` or `advance` holds all work for its repository, including during backoff and after exhaustion. Webhooks still enqueue and other repositories can run. A dead cleanup requires attention but does not hold the repository. Monitor `jobs` and `candidates` together: a completed job can also mean validation stopped the write. Before changing policy or upgrading, drain writes and inspect any legacy pushes that lack a durable job.
+
+For a stuck write, stop workers and compare the job's candidate ID, base, SHA, members and policy with the database, remote refs and GitHub history. Investigate other writers or protection changes. After resolving a transient failure and verifying the original authorization and exact old or intended tip, an operator can requeue the **same** dead job by setting `state='waiting', tries=0, due=now()` for its specific ID. Never clear a hold by deleting the job, editing its payload or forcing a ref. Divergence requires manual reconciliation.
+
+**Operational limits:** GitHub provides no atomic transaction spanning PR state, checks, PostgreSQL and Git. Changes after final reads remain a race. Recovery assumes exclusive target and temporary-branch writers, trustworthy ref listings and intact database records. A matching tip cannot identify who pushed it. Keep Git versions consistent across workers and budget for repeated fetches, composition and API checks. This recovery covers merge refs only; a crash can still leave duplicate pending checks or an unrecorded repair push. Monitor failed webhook deliveries, reconcile external state before retries, and restrict database access and backups.
 
 Local Docker and CLI stand-ins exercise mixed routing, arguments, credentials, stdin separation and NDJSON with synthetic keys. The Docker build, restricted network, real provider access, billing, live GitHub App, Actions gates and protected remote pushes have not been exercised here. Validate on synthetic data and a disposable installation before considering live writes.
 

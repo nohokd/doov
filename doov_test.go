@@ -306,7 +306,7 @@ func postgres(t *testing.T) *pgxpool.Pool {
 	ctx := context.Background()
 	cfg, e := pgxpool.ParseConfig(dsn)
 	must(t, e)
-	name := "test_" + strings.ReplaceAll(t.Name(), " ", "_") + fmt.Sprint(os.Getpid())
+	name := "test_" + strings.NewReplacer(" ", "_", "/", "_").Replace(t.Name()) + fmt.Sprint(os.Getpid())
 	cfg.ConnConfig.RuntimeParams["search_path"] = name
 	cfg.MaxConns = max(cfg.MaxConns, 12)
 	db, e := pgxpool.NewWithConfig(ctx, cfg)

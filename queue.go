@@ -3,10 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
+	"reflect"
 	"slices"
-	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type Candidate struct {
@@ -16,11 +17,27 @@ type Candidate struct {
 	Created           time.Time
 }
 
+// The exclusive job records authorization before a push. Its completion
+// and the observed outcome in candidates commit in the same transaction.
+type candidateWrite struct {
+	ID     int64
+	SHA    string
+	Group  []PR
+	Policy Policy
+	App    string
+}
+
+func (t *task) plan(kind string, c Candidate, group []PR) error {
+	p := Payload{Write: &candidateWrite{c.ID, c.SHA, group, t.Policy, t.s.app}}
+	return t.exec(`insert into jobs(repo,num,kind,key,payload) values($1,0,$2,$3,$4)`,
+		t.Repo, kind, fmt.Sprintf("%s:%d", kind, c.ID), p)
+}
+
 // Deletion uses the same advertised-tip guard as creation. Restrict it to
 // the content-addressed temporary namespace even if job data is malformed.
 func (t *task) cleanup() error {
 	h := t.Snapshot.Head
-	if !sha.MatchString(h) {
+	if !sha.MatchString(h) || h == absent {
 		return errors.New("invalid temporary ref")
 	}
 	w, e := t.newWork()
@@ -28,27 +45,41 @@ func (t *task) cleanup() error {
 		return e
 	}
 	defer w.close()
-	ref := "refs/heads/doov/candidate-" + h
-	current, e := w.git("ls-remote", w.remote, ref)
-	if e != nil || current != h+"\t"+ref {
+	branch := "doov/candidate-" + h
+	if done, e := w.applied(branch, h, absent); e != nil || done {
 		return e
 	}
-	if e = w.installHook(h, strings.Repeat("0", 40)); e != nil {
+	if e = w.installHook(h, absent); e != nil {
 		return e
 	}
-	_, e = w.git("push", "--porcelain", w.remote, ":"+ref)
-	return e
+	_, e = w.git("push", "--porcelain", w.remote, ":refs/heads/"+branch)
+	return w.confirm(branch, h, absent, e)
+}
+
+func (t *task) candidate(state string) (Candidate, error) {
+	var c Candidate
+	e := t.row(`select id,base,sha,branch,members,created from candidates where repo=$1 and target=$2 and state=$3 for update`,
+		t.Repo, t.Target, state).Scan(&c.ID, &c.Base, &c.SHA, &c.Branch, &c.Members, &c.Created)
+	if e == nil && (len(c.Members) < 1 || len(c.Members) > t.Batch || !sha.MatchString(c.SHA) ||
+		!sha.MatchString(c.Base) || c.SHA == absent || c.Base == absent || c.Base == c.SHA || c.Branch != "doov/candidate-"+c.SHA) {
+		e = errors.New("invalid candidate")
+	}
+	return c, e
 }
 
 func (t *task) queue() error {
 	if !t.Live || !t.Merge {
 		return nil
 	}
-	var c Candidate
-	e := t.row(`select id,base,sha,branch,members,created from candidates where repo=$1 and target=$2 and state='testing'`, t.Repo, t.Target).Scan(&c.ID, &c.Base, &c.SHA, &c.Branch, &c.Members, &c.Created)
+	c, e := t.candidate("testing")
 	if e == nil {
 		t.again = true
-		return t.test(c)
+		w, e := t.newWork()
+		if e != nil {
+			return e
+		}
+		defer w.close()
+		return t.test(w, c)
 	}
 	if !errors.Is(e, pgx.ErrNoRows) {
 		return e
@@ -104,6 +135,11 @@ func (t *task) eligible(a PR) (bool, error) {
 		return false, e
 	}
 	if cur != a.Snapshot {
+		// A reset may need to wait for a pending invalidation. A write
+		// blocks that job until it retires, so leave reset to a sync.
+		if t.Kind == "create" || t.Kind == "advance" {
+			return false, t.add("sync", cur, nil)
+		}
 		return false, t.reset(a, cur)
 	}
 	// A previous successful ID can still be fetched after a new pending
@@ -160,78 +196,85 @@ func (t *task) integrationOK(w *work, a PR, tip string) (bool, error) {
 }
 
 func (t *task) build(group []PR) error {
-	first := group[0]
-	w, e := t.checkout(first.Snapshot)
+	w, e := t.newWork()
 	if e != nil {
 		return e
 	}
 	defer w.close()
-	if _, e = w.git("checkout", "-q", "--detach", first.Base); e != nil {
+	c, e := t.compose(w, group, t.Started)
+	if e != nil || c.SHA == "" {
 		return e
 	}
-	var members []Snapshot
+	if e = t.row(`insert into candidates(repo,target,base,sha,branch,members,created)
+		values($1,$2,$3,$4,$5,$6,$7) returning id`, t.Repo, t.Target, c.Base, c.SHA, c.Branch, c.Members, c.Created).Scan(&c.ID); e != nil {
+		return e
+	}
+	return t.plan("create", c, group)
+}
+
+// Rebuild in a disposable checkout from exact refs. Both Git dates and the
+// build identifier are fixed by the original claim, including across retries.
+func (t *task) compose(w *work, group []PR, created time.Time) (Candidate, error) {
+	w.mergeDate = created
+	c := Candidate{Base: group[0].Base, Created: created}
 	for i, a := range group {
-		if i > 0 {
-			if e = w.fetchSnapshot(a.Snapshot); e != nil {
-				return e
+		if e := w.fetchSnapshot(a.Snapshot); e != nil {
+			return Candidate{}, e
+		}
+		if i == 0 {
+			if _, e := w.git("checkout", "-q", "--detach", c.Base); e != nil {
+				return Candidate{}, e
 			}
 		}
 		// Stacked PRs may already be contained in an earlier member. Git
 		// would skip that merge and leave nothing for commit to record.
 		if _, err := w.git("merge-base", "--is-ancestor", a.Head, "HEAD"); err == nil {
 			if i > 0 {
-				return t.failed(group, "overlapping heads", true)
+				return Candidate{}, t.failed(group, "overlapping heads", true)
 			}
-			return t.failed([]PR{a}, "Head already contained in target", false)
+			return Candidate{}, t.failed([]PR{a}, "Head already contained in target", false)
 		}
 		conflict, e := w.merge(a.Head)
 		if e != nil {
-			return e
+			return Candidate{}, e
 		}
 		if conflict {
 			if i > 0 {
-				return t.failed(group, "combined conflict", true)
+				return Candidate{}, t.failed(group, "combined conflict", true)
 			}
 			if e = t.fresh(a.Snapshot); e != nil {
-				return e
+				return Candidate{}, e
 			}
 			if !t.canRepair(a) {
-				return t.failed([]PR{a}, "merge conflict: manual resolution required", false)
+				return Candidate{}, t.failed([]PR{a}, "merge conflict: manual resolution required", false)
 			}
 			if e = t.publish(a, "MUST_FIX", "Merge conflict; attempting repair"); e != nil {
-				return e
+				return Candidate{}, e
 			}
 			if e = t.status(a.Snapshot, "conflict"); e != nil {
-				return e
+				return Candidate{}, e
 			}
-			return t.add("conflict", a.Snapshot, nil)
+			return Candidate{}, t.add("conflict", a.Snapshot, nil)
 		}
-		tip, e := w.commit(fmt.Sprintf("Merge #%d via Doov", a.Num))
+		tip, e := w.commit(fmt.Sprintf("Merge #%d via Doov\n\nBuild: %d", a.Num, created.UnixMicro()))
 		if e != nil {
-			return e
+			return Candidate{}, e
 		}
 		if ok, e := t.integrationOK(w, a, tip); !ok {
-			return e
+			return Candidate{}, e
 		}
-		members = append(members, a.Snapshot)
+		c.SHA, c.Branch = tip, "doov/candidate-"+tip
+		c.Members = append(c.Members, a.Snapshot)
 	}
-	h, e := w.git("rev-parse", "HEAD")
-	if e != nil {
-		return e
-	}
-	branch := "doov/candidate-" + h
-	if e = w.verifyBatch(Candidate{Base: first.Base, SHA: h, Members: members}); e != nil {
-		return e
+	if e := w.verifyBatch(c); e != nil {
+		return Candidate{}, e
 	}
 	for _, a := range group {
-		if e = t.fresh(a.Snapshot); e != nil {
-			return e
+		if e := t.fresh(a.Snapshot); e != nil {
+			return Candidate{}, e
 		}
 	}
-	if e = t.exec(`insert into candidates(repo,target,base,sha,branch,members,state) values($1,$2,$3,$4,$5,$6,'testing')`, t.Repo, t.Target, first.Base, h, branch, members); e != nil {
-		return e
-	}
-	return w.push(branch, strings.Repeat("0", 40), h)
+	return c, nil
 }
 func (t *task) failed(group []PR, reason string, split bool) error {
 	for _, a := range group {
@@ -252,15 +295,100 @@ func (t *task) failed(group []PR, reason string, split bool) error {
 	}
 	return nil
 }
-func (t *task) test(c Candidate) error {
-	if len(c.Members) < 1 || len(c.Members) > t.Batch || !sha.MatchString(c.SHA) || !sha.MatchString(c.Base) || c.Branch != "doov/candidate-"+c.SHA {
-		return errors.New("invalid candidate")
+func (t *task) finish(c Candidate, status string) error {
+	if status == "merged" {
+		for _, m := range c.Members {
+			if e := t.status(m, status); e != nil {
+				return e
+			}
+		}
 	}
-	finish := func(status string) error {
-		if e := t.exec("update candidates set state=$2 where id=$1", c.ID, status); e != nil {
+	if e := t.exec("update candidates set state=$2 where id=$1", c.ID, status); e != nil {
+		return e
+	}
+	if status == "testing" {
+		return nil
+	}
+	return enqueue(t.Context, t.Tx, t.Repo, 0, "cleanup", fmt.Sprint(c.ID), Payload{Snapshot: Snapshot{Head: c.SHA}})
+}
+
+// Only a committed write job can interpret an exact new tip as success.
+// Observe it before asking GitHub about a PR that the push may have closed.
+func (t *task) writeCandidate() error {
+	p := t.Write
+	if !t.Live || !t.Merge || p == nil || p.App != t.s.app || !reflect.DeepEqual(p.Policy, t.Policy) {
+		return errors.New("missing or changed candidate authorization")
+	}
+	state := "testing"
+	if t.Kind == "create" {
+		state = "building"
+	}
+	c, e := t.candidate(state)
+	if e != nil {
+		return e
+	}
+	if c.ID != p.ID || c.SHA != p.SHA || len(c.Members) != len(p.Group) {
+		return errors.New("candidate write mismatch")
+	}
+	for i, m := range c.Members {
+		a, e := t.load(m.Num)
+		if e != nil {
 			return e
 		}
-		return enqueue(t.Context, t.Tx, t.Repo, 0, "cleanup", fmt.Sprint(c.ID), Payload{Snapshot: Snapshot{Head: c.SHA}})
+		if a != p.Group[i] || a.Snapshot != m || a.Base != c.Base || a.Target != t.Target || a.Status != "OK" || a.Check <= 0 {
+			return errors.New("candidate approval changed")
+		}
+	}
+	w, e := t.newWork()
+	if e != nil {
+		return e
+	}
+	defer w.close()
+	if t.Kind == "advance" {
+		if done, e := w.applied(t.Target, c.Base, c.SHA); e != nil {
+			return e
+		} else if done {
+			return t.finish(c, "merged")
+		}
+		return t.test(w, c)
+	}
+	done, e := w.applied(c.Branch, absent, c.SHA)
+	if e != nil {
+		return e
+	}
+	if !done {
+		for _, a := range p.Group {
+			ok, e := t.eligible(a)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return t.finish(c, "stale")
+			}
+		}
+		rebuilt, e := t.compose(w, p.Group, c.Created)
+		if errors.Is(e, stale) {
+			return t.finish(c, "stale")
+		}
+		if e != nil {
+			return e
+		}
+		if rebuilt.SHA == "" {
+			return t.finish(c, "failed")
+		}
+		if rebuilt.SHA != c.SHA {
+			return errors.New("candidate rebuild differs from authorized commit")
+		}
+		if e = w.confirm(c.Branch, absent, c.SHA, w.push(c.Branch, absent, c.SHA)); e != nil {
+			return e
+		}
+	}
+	return t.finish(c, "testing")
+}
+
+func (t *task) test(w *work, c Candidate) error {
+	finish := func(status string) error {
+		return t.finish(c, status)
 	}
 	var group []PR
 	for _, m := range c.Members {
@@ -281,7 +409,7 @@ func (t *task) test(c Candidate) error {
 		group = append(group, a)
 	}
 	skip := len(group) == 1 && group[0].Skip == "candidate"
-	if !skip {
+	if !skip && t.Kind == "queue" {
 		state, e := t.gh.gates(t.Context, c.SHA, t.Candidate)
 		if e != nil {
 			return e
@@ -296,30 +424,18 @@ func (t *task) test(c Candidate) error {
 			return t.failed(group, fmt.Sprintf("candidate %s: %s (check suite: https://github.com/%s/commit/%s/checks)", c.SHA, state, t.Repo, c.SHA), len(group) > 1)
 		}
 	}
-	w, e := t.checkout(group[0].Snapshot)
-	if errors.Is(e, stale) {
-		return finish("stale")
-	}
-	if e != nil {
-		return e
-	}
-	defer w.close()
-	for _, a := range group[1:] {
-		if e = w.fetchSnapshot(a.Snapshot); errors.Is(e, stale) {
+	for _, a := range group {
+		if e := w.fetchSnapshot(a.Snapshot); errors.Is(e, stale) {
 			return finish("stale")
 		} else if e != nil {
 			return e
 		}
 	}
 	ref := "refs/heads/" + c.Branch
-	current, e := w.git("ls-remote", w.remote, ref)
-	if e != nil {
+	if _, e := w.applied(c.Branch, c.SHA, c.SHA); e != nil {
 		return e
 	}
-	if current != c.SHA+"\t"+ref {
-		return finish("stale")
-	}
-	if _, e = w.git("fetch", "--no-tags", "--no-write-fetch-head", w.remote, ref+":refs/doov/candidate"); e != nil {
+	if _, e := w.git("fetch", "--no-tags", "--no-write-fetch-head", w.remote, ref+":refs/doov/candidate"); e != nil {
 		return e
 	}
 	tip, e := w.git("rev-parse", "--verify", "refs/doov/candidate")
@@ -327,7 +443,7 @@ func (t *task) test(c Candidate) error {
 		return e
 	}
 	if tip != c.SHA {
-		return finish("stale")
+		return fmt.Errorf("%w: fetched %s is %s", unexpectedRef, ref, tip)
 	}
 	if e = w.verifyBatch(c); e != nil {
 		return e
@@ -349,7 +465,7 @@ func (t *task) test(c Candidate) error {
 			return finish("stale")
 		}
 	}
-	if !skip {
+	if !skip && t.Kind == "advance" {
 		state, e := t.gh.gates(t.Context, c.SHA, t.Candidate)
 		if e != nil {
 			return e
@@ -359,17 +475,20 @@ func (t *task) test(c Candidate) error {
 		}
 	}
 	for _, a := range group {
-		if e = t.fresh(a.Snapshot); e != nil {
+		if e = t.fresh(a.Snapshot); errors.Is(e, stale) {
+			return finish("stale")
+		} else if e != nil {
 			return e
 		}
 	}
-	if e = w.push(t.Target, c.Base, c.SHA); e != nil {
+	if t.Kind == "queue" {
+		return t.plan("advance", c, group)
+	}
+	if t.Kind != "advance" || t.Write == nil {
+		return errors.New("missing target authorization")
+	}
+	if e = w.confirm(t.Target, c.Base, c.SHA, w.push(t.Target, c.Base, c.SHA)); e != nil {
 		return e
-	}
-	for _, a := range group {
-		if e = t.status(a.Snapshot, "merged"); e != nil {
-			return e
-		}
 	}
 	return finish("merged")
 }
