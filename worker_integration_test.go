@@ -28,10 +28,11 @@ import (
 type localWorker struct {
 	*Service
 	*localGit
-	review, ci checkRun
-	label      string
-	polls      int
-	requests   atomic.Int32
+	review, ci               checkRun
+	label                    string
+	closed                   bool
+	polls, pulls, deliveries int
+	requests                 atomic.Int32
 }
 
 func newLocalWorker(t *testing.T, f *localGit) *localWorker {
@@ -123,10 +124,15 @@ func (x *localWorker) github(r *http.Request) (*http.Response, error) {
 	case r.Method == "GET" && path == "/collaborators/alice/permission":
 		return reply(object{"permission": "maintain"})
 	case r.Method == "GET" && path == "/pulls/1":
+		x.pulls++
+		state := "open"
+		if x.closed {
+			state = "closed"
+		}
 		side := func(repo, ref, gitRef string) object {
 			return object{"repo": object{"full_name": repo}, "ref": ref, "sha": gitOut(t, &x.bare, "rev-parse", gitRef)}
 		}
-		return reply(object{"number": 1, "state": "open", "draft": false,
+		return reply(object{"number": 1, "state": state, "draft": false,
 			"head": side("fork/r", "feature", "refs/pull/1/head"), "base": side("org/r", "main", "refs/heads/main")})
 	case r.Method == "POST" && path == "/check-runs":
 		if body.Head != x.head || body.Status != "in_progress" || body.Name != "doov/review" {
@@ -175,7 +181,8 @@ func (x *localWorker) deliver(kind, action string) {
 	mac := hmac.New(sha256.New, x.secret)
 	io.WriteString(mac, body)
 	req.Header.Set("X-Hub-Signature-256", fmt.Sprintf("sha256=%x", mac.Sum(nil)))
-	req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("%s-%d", kind, x.polls))
+	x.deliveries++
+	req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("%s-%d", kind, x.deliveries))
 	req.Header.Set("X-GitHub-Event", kind)
 	w := httptest.NewRecorder()
 	x.webhook(w, req)
@@ -187,18 +194,28 @@ func (x *localWorker) deliver(kind, action string) {
 // Drive the real claim and execution transactions until only delayed polls
 // remain. No sleeps, lease edits, forged payloads or direct status changes.
 func (x *localWorker) drain() {
+	x.until("")
+}
+
+// Stop with a real claim just before the requested phase executes.
+func (x *localWorker) until(kind string) Job {
 	t := x.t
+	t.Helper()
 	for range 20 {
 		j, err := x.take(t.Context())
-		if errors.Is(err, pgx.ErrNoRows) {
-			return
+		if errors.Is(err, pgx.ErrNoRows) && kind == "" {
+			return Job{}
 		}
 		must(t, err)
+		if j.Kind == kind {
+			return j
+		}
 		if err := x.execute(t.Context(), j); err != nil {
 			t.Fatalf("%s: %v", j.Kind, err)
 		}
 	}
 	t.Fatal("queue did not settle")
+	return Job{}
 }
 
 func (x *localWorker) startCI(h string) {
@@ -207,6 +224,12 @@ func (x *localWorker) startCI(h string) {
 	}
 	x.ci = checkRun{ID: 103, Head: h, Name: "integration", Status: "in_progress"}
 	x.ci.App.ID = 9
+}
+
+func (x *localWorker) advance() Job {
+	x.ci.Status, x.ci.Conclusion = "completed", "success"
+	x.deliver("check_run", "completed")
+	return x.until("advance")
 }
 
 // Keep the transports and local Git guard executable on Go-only builders.
@@ -350,6 +373,29 @@ func protectedWorker(t *testing.T, existing bool) {
 }
 
 func TestPostgresDirectProtectedApproval(t *testing.T) {
+	x := protectedApproval(t)
+	must(t, x.execute(t.Context(), x.advance()))
+	x.drain()
+	if gitOut(t, &x.bare, "rev-parse", "main") != x.ci.Head || x.requests.Load() != 0 {
+		t.Fatal("direct approval did not survive candidate revalidation")
+	}
+}
+
+func TestPostgresProtectedRecheck(t *testing.T) {
+	x := protectedApproval(t)
+	j := x.advance()
+	// An approval tied to another check cannot authorize the actual push.
+	_, err := x.db.Exec(t.Context(), `update runs set result=result || '{"CheckID":99}' where role='maintainer'`)
+	must(t, err)
+	must(t, x.execute(t.Context(), j))
+	x.drain()
+	if x.review.Conclusion != "failure" || x.label != "doov:human-needed" ||
+		gitOut(t, &x.bare, "rev-parse", "main") != x.base || gitOut(t, &x.bare, "for-each-ref", "refs/heads/doov") != "" {
+		t.Fatal("advance failed to recheck the protected approval")
+	}
+}
+
+func protectedApproval(t *testing.T) *localWorker {
 	db := postgres(t)
 	f := newLocalGit(t)
 	f.head = f.rename()
@@ -372,4 +418,5 @@ func TestPostgresDirectProtectedApproval(t *testing.T) {
 	if x.requests.Load() != 0 || x.review.Conclusion != "success" || gitOut(t, &f.bare, "rev-parse", "main") != f.base {
 		t.Fatal("expected explicitly approved rename awaiting CI")
 	}
+	return x
 }

@@ -86,7 +86,9 @@ func TestPostgresWorkers(t *testing.T) {
 
 	// Reproduce the old schema, including a still-leased pre-upgrade job.
 	exec(schema)
-	exec(`drop index one_pr_worker, one_branch_writer;
+	exec(`create table doov_migrations(version int primary key);
+	      insert into doov_migrations values(1);
+	      drop index one_pr_worker, one_branch_writer, pending_candidate_write;
 	      alter table jobs drop column started_at;
 	      create unique index one_worker on jobs(repo) where state='running';
 	      insert into repos values('org/r'),('org/other')`)
@@ -129,7 +131,7 @@ func TestPostgresWorkers(t *testing.T) {
 		}
 	}
 
-	for _, k := range []string{"sync", "invalidate", "command", "refresh", "labels", "queue", "cleanup", "checks", "future"} {
+	for _, k := range []string{"sync", "invalidate", "command", "refresh", "labels", "queue", "create", "advance", "cleanup", "checks", "future"} {
 		exec("truncate jobs")
 		add(repo, 1, "review", "a")
 		first := want("review", 1)
@@ -142,6 +144,22 @@ func TestPostgresWorkers(t *testing.T) {
 		want(k, 0)
 		add(repo, 3, "sync", "")
 		blocked()
+	}
+
+	// Even after exhaustion an unresolved write holds just its repository.
+	exec("truncate jobs")
+	add(repo, 0, "advance", "")
+	exec(`update jobs set state='dead'`)
+	add(repo, 1, "review", "a")
+	add("org/other", 1, "review", "b")
+	if j := want("review", 1); j.Repo != "org/other" {
+		t.Fatal(j)
+	}
+	blocked()
+	_, err := db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values('org/r',0,'create','create:1','{}')`)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "pending_candidate_write" {
+		t.Fatal("missing write exclusion after upgrade", err)
 	}
 
 	// Live sync interleaves labels and models. Drain the short jobs first.
