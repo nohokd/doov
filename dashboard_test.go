@@ -242,7 +242,8 @@ func TestDashboardPostgres(t *testing.T) {
 	_, e = db.Exec(ctx, schema)
 	must(t, e)
 	repo := "example/project"
-	s := Service{db: db, Config: Config{Repos: map[string]Policy{repo: {Target: "master"}, "example/other": {Target: "develop"}}}}
+	s := Service{db: db, Config: Config{Workers: 4, ReviewWorkers: 3, RepairWorkers: 2,
+		Repos: map[string]Policy{repo: {Target: "master"}, "example/other": {Target: "develop"}}}}
 	d, e := newDashboard(&s, strings.Repeat("k", 32))
 	must(t, e)
 	_, e = db.Exec(ctx, `insert into repos values($1),('removed/private')`, repo)
@@ -266,6 +267,16 @@ func TestDashboardPostgres(t *testing.T) {
 	}
 	_, e = db.Exec(ctx, `insert into dashboard_prs values($1,50,'old merge','closed',false,$2,$3,'master','feature/m',now(),now()-interval '8 days'),('removed/private',1,'secret','open',false,$2,$3,'master','private',now(),null)`, repo, head, base)
 	must(t, e)
+	_, e = db.Exec(ctx, `update dashboard_prs set merged_at=now()-interval '25 hours' where num=43;
+		insert into jobs(repo,num,kind,key,payload) values('removed/private',1,'sync','removed','{}');
+		update jobs set state='running',kind=case num when 1 then 'verify' when 2 then 'conflict' else 'review' end where num<=3;
+		update jobs set state='dead' where num=4;
+		update jobs set state='done' where num=5;
+		update jobs set due=now()+interval '1 hour' where num=6;
+		update jobs set due=now()-interval '1 hour' where num=7`)
+	must(t, e)
+	var oldest time.Time
+	must(t, db.QueryRow(ctx, `select due from jobs where num=7`).Scan(&oldest))
 	a, e := d.load(ctx, dashboardQuery{PRPage: 1, RunPage: 1, JobPage: 1})
 	must(t, e)
 	if a.PRCount != 27 || len(a.PRs) != 25 || a.RunCount != 27 || len(a.Runs) != 25 || len(a.Jobs) != 25 || len(a.Merged) != 10 {
@@ -274,6 +285,11 @@ func TestDashboardPostgres(t *testing.T) {
 	if a.PRs[0].Status != "candidate CI" || a.PRs[1].Status != "draft" || a.Merged[0].Num != 30 || a.Merged[9].Num != 39 {
 		t.Fatalf("status or merge ordering: %+v %+v", a.PRs[:2], a.Merged)
 	}
+	m := a.Queue
+	if a.Merged24h != 13 || m.Due != 21 || m.Delayed != 1 || m.OldestDue == nil || !m.OldestDue.Equal(oldest) ||
+		m.Active != 3 || m.Reviews != 2 || m.Repairs != 1 || m.Workers != 4 || m.ReviewWorkers != 3 || m.RepairWorkers != 2 {
+		t.Fatalf("incorrect scoped metrics: merges=%d queue=%+v", a.Merged24h, m)
+	}
 	b, e := d.load(ctx, dashboardQuery{Repo: repo, PRPage: 2, RunPage: 2, JobPage: 2})
 	must(t, e)
 	if len(b.PRs) != 2 || len(b.Runs) != 2 || len(b.Jobs) != 2 {
@@ -281,7 +297,7 @@ func TestDashboardPostgres(t *testing.T) {
 	}
 	b, e = d.load(ctx, dashboardQuery{Repo: "example/other", PRPage: 1, RunPage: 1, JobPage: 1})
 	must(t, e)
-	if b.PRCount != 0 || len(b.Merged) != 0 {
+	if b.PRCount != 0 || len(b.Merged) != 0 || b.Merged24h != 0 || b.Queue.Active != 0 || b.Queue.Due != 0 || b.Queue.OldestDue != nil {
 		t.Fatal("repo filter")
 	}
 	// Removing recent rows must not cause an older merge to fill the list.
@@ -308,7 +324,7 @@ func TestDashboardPostgres(t *testing.T) {
 	must(t, c.SetReadDeadline(time.Now().Add(8*time.Second)))
 	var initial dashboardData
 	must(t, c.ReadJSON(&initial))
-	if initial.PRs[0].Status != "candidate CI" {
+	if initial.PRs[0].Status != "candidate CI" || initial.Merged24h != 1 || initial.Queue.Due != 21 {
 		t.Fatal("initial websocket")
 	}
 	_, e = db.Exec(ctx, `update prs set status='HUMAN_NEEDED' where repo=$1 and num=1`, repo)

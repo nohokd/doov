@@ -62,7 +62,12 @@ function render(data){
  const problems=repos.filter(r=>r.Error||!r.Synced||Date.now()-new Date(r.Synced).getTime()>180000);
  $("inventory").textContent=problems.length?"Inventory pending or stale: "+problems.map(r=>r.Name+(r.Error?" ("+r.Error+")":"")).join(", "):"GitHub inventory refreshed: "+repos.map(r=>r.Name+" · "+date(r.Synced)).join(" | ");
  $("inventory").className="notice"+(problems.length?" warning":"");
- $("pr-count").textContent=data.PRCount;$("merged-count").textContent=data.Merged.length;$("run-count").textContent=data.RunCount;$("job-count").textContent=data.JobCount;
+ $("pr-count").textContent=data.PRCount;$("merged-count").textContent=data.Merged24h;
+ $("activity-counts").textContent=`History: ${data.RunCount} runs · ${data.JobCount} jobs`;
+ const q=data.Queue;
+ $("due").textContent=q.Due;$("backlog").textContent=`${q.Delayed} delayed · Oldest due: ${date(q.OldestDue)}`;
+ $("active").textContent=`${q.Active} / ${q.Workers}`;
+ $("classes").textContent=`Review ${q.Reviews}/${q.ReviewWorkers} · Repair ${q.Repairs}/${q.RepairWorkers}`;
  prRows("prs",data.PRs);prRows("merged",data.Merged,true);runRows(data.Runs);jobRows(data.Jobs);
  const changed=[pager("prs",data.PRCount),pager("runs",data.RunCount),pager("jobs",data.JobCount)].some(Boolean);if(changed)connect();
 }

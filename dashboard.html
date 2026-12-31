@@ -7,7 +7,12 @@
 <main>
 <section class="intro"><div><p class="eyebrow">THE MOAT / LIVE OPERATIONS</p><h1>Pull request control room</h1><p class="muted">Review, repair and merge activity across your repositories.</p></div><label class="filter">Repository<select id="repo"><option value="">All repositories</option></select></label></section>
 <div id="inventory" class="notice" role="status">Waiting for repository inventory…</div>
-<section class="stats" aria-label="Summary"><article><p>Visible non-merged PRs</p><strong id="pr-count">—</strong></article><article><p>Recent merges · max 10</p><strong id="merged-count">—</strong></article><article><p>Run history</p><strong id="run-count">—</strong></article><article><p>Jobs</p><strong id="job-count">—</strong></article></section>
+<section class="stats" aria-label="Summary">
+<article><p>Non-merged PRs</p><strong id="pr-count">—</strong><p id="activity-counts"></p></article>
+<article><p>GitHub merges · last 24h</p><strong id="merged-count">—</strong></article>
+<article><p>Jobs due</p><strong id="due">—</strong><p id="backlog"></p></article>
+<article><p>Active slots / shared limits</p><strong id="active">—</strong><p id="classes"></p></article>
+</section>
 <section class="panel"><div class="section-title"><div><h2>Pull requests</h2><p>All open and unmerged closed PRs.</p></div><div class="pagination" id="prs-pager"><button data-page="prs" data-delta="-1">←</button><span></span><button data-page="prs" data-delta="1">→</button></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Repair rounds</th><th>Updated</th></tr></thead><tbody id="prs"></tbody></table></div></section>
 <section class="panel"><div class="section-title"><div><h2>Recently merged</h2><p>At most 10 merged PRs in the past seven days, newest first.</p></div></div><div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Status</th><th>Branch → target</th><th>Merged</th></tr></thead><tbody id="merged"></tbody></table></div></section>
 <section class="panel"><div class="section-title"><div><h2>Run logs</h2><p>Reviews, repairs, challenges, queue decisions and escalations.</p></div><div class="pagination" id="runs-pager"><button data-page="runs" data-delta="-1">←</button><span></span><button data-page="runs" data-delta="1">→</button></div></div><div id="runs" class="logs"></div></section>

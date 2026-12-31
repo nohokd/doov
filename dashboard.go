@@ -358,6 +358,13 @@ type dashboardData struct {
 	Runs                        []dashboardRun
 	Jobs                        []dashboardJob
 	PRCount, RunCount, JobCount int
+	Merged24h                   int
+	Queue                       dashboardQueue
+}
+type dashboardQueue struct {
+	Due, Delayed, Active, Reviews, Repairs int
+	OldestDue                              *time.Time
+	Workers, ReviewWorkers, RepairWorkers  workerCount
 }
 
 func (d *dashboard) load(ctx context.Context, q dashboardQuery) (dashboardData, error) {
@@ -409,7 +416,9 @@ func (d *dashboard) load(ctx context.Context, q dashboardQuery) (dashboardData, 
 			}
 			return rows.Err()
 		}
-		if e := tx.QueryRow(ctx, `select count(*) from dashboard_prs where repo=any($1) and merged_at is null`, scoped).Scan(&a.PRCount); e != nil {
+		if e := tx.QueryRow(ctx, `select count(*) filter(where merged_at is null),
+			count(*) filter(where merged_at between now()-interval '24 hours' and now())
+			from dashboard_prs where repo=any($1)`, scoped).Scan(&a.PRCount, &a.Merged24h); e != nil {
 			return e
 		}
 		rows, e := tx.Query(ctx, "select "+fields+join+` and p.merged_at is null order by (p.github_state='open') desc,p.updated desc,p.repo,p.num desc limit $3 offset $4`, scoped, targets, dashboardPageSize, (q.PRPage-1)*dashboardPageSize)
@@ -446,7 +455,18 @@ func (d *dashboard) load(ctx context.Context, q dashboardQuery) (dashboardData, 
 		if e != nil {
 			return e
 		}
-		if e = tx.QueryRow(ctx, "select count(*) from jobs where repo=any($1)", scoped).Scan(&a.JobCount); e != nil {
+		// Counts follow the repository selection. Limits are shared by all repos.
+		m := &a.Queue
+		m.Workers, m.ReviewWorkers, m.RepairWorkers = d.s.Workers, d.s.ReviewWorkers, d.s.RepairWorkers
+		if e = tx.QueryRow(ctx, `select count(*),
+			count(*) filter(where state='waiting' and due<=now()),
+			count(*) filter(where state='waiting' and due>now()),
+			min(due) filter(where state='waiting' and due<=now()),
+			count(*) filter(where state='running'),
+			count(*) filter(where state='running' and kind in ('review','verify')),
+			count(*) filter(where state='running' and kind in ('repair','conflict'))
+			from jobs where repo=any($1)`, scoped).Scan(&a.JobCount, &m.Due, &m.Delayed, &m.OldestDue,
+			&m.Active, &m.Reviews, &m.Repairs); e != nil {
 			return e
 		}
 		rows, e = tx.Query(ctx, `select id,repo,num,kind,state,tries,due,left(coalesce(error,''),2000) from jobs where repo=any($1) order by id desc limit $2 offset $3`, scoped, dashboardPageSize, (q.JobPage-1)*dashboardPageSize)

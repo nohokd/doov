@@ -136,6 +136,12 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) {
 			branch := strings.TrimPrefix(ev.Ref, "refs/heads/")
 			return enqueue(ctx, tx, repo, n, kind, id, Payload{Snapshot: Snapshot{Branch: branch}})
 		}
+		if kind == "checks" {
+			// Completion events carry no verdict. One exclusive wake covers
+			// them all: the poll cannot read GitHub until this job commits.
+			// Keep the key distinct from a poll already reading GitHub.
+			return enqueue(ctx, tx, repo, 0, kind, "wake", Payload{})
+		}
 		return enqueue(ctx, tx, repo, n, kind, id, Payload{Command: cmd})
 	})
 	if e != nil {
@@ -331,7 +337,9 @@ func (s *Service) execute(parent context.Context, j Job) error {
 		if t.Installation == 0 {
 			return errors.New("repository disabled")
 		}
-		if !t.post {
+		// These controls only enqueue DB work. Their successors authenticate
+		// independently when they read GitHub.
+		if !t.post && j.Kind != "checks" && j.Kind != "refresh" {
 			g, e := s.login(ctx, j.Repo)
 			if e != nil {
 				return e
