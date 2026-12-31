@@ -239,7 +239,7 @@ func (t *task) model(a PR) error {
 	}
 	text, usage, e := t.infer(w, write, prompt)
 	if e != nil {
-		if t.Tries < 3 && t.s.Sandbox.Image != "" {
+		if t.Tries < 3 && t.s.Sandbox.enabled() {
 			return e
 		}
 		return t.human(a, "Inference unavailable")

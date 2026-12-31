@@ -1,0 +1,111 @@
+services:
+  agent:
+    image: doov-agent-${DOOV_INSTANCE:?set a unique instance slug}:unified
+    # Coolify runs compose build in the checkout, then up from a config-only directory.
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+      labels:
+        io.doov.instance: ${DOOV_INSTANCE:?set a unique instance slug}
+    entrypoint: ["/bin/true"]
+    network_mode: none
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  broker:
+    build:
+      context: .
+      target: broker
+    user: "0:0"
+    command: ["-broker", "-config", "/run/doov.yaml"]
+    depends_on:
+      agent:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      DOOV_RUNNER_IMAGE: doov-agent-${DOOV_INSTANCE:?set a unique instance slug}:unified
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
+    configs:
+      - source: policy
+        target: /run/doov.yaml
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - control:/control
+      - jobs:/jobs
+    healthcheck:
+      test: ["CMD", "doov", "-runner-health", "-config", "/run/doov.yaml"]
+      interval: 10s
+      timeout: 7s
+      retries: 6
+      start_period: 30s
+
+  app:
+    build:
+      context: .
+      target: app
+    user: "10001:10001"
+    command: ["-config", "/run/doov.yaml"]
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    expose: ["8080"]
+    networks: [proxy]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${DOOV_INSTANCE}"
+      - "traefik.http.routers.doov-${DOOV_INSTANCE}.rule=Host(`${DOOV_HOST:?set the app DNS name}`)"
+      - "traefik.http.routers.doov-${DOOV_INSTANCE}.entrypoints=https"
+      - "traefik.http.routers.doov-${DOOV_INSTANCE}.tls=true"
+      - "traefik.http.routers.doov-${DOOV_INSTANCE}.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.doov-${DOOV_INSTANCE}.service=doov-${DOOV_INSTANCE}"
+      - "traefik.http.services.doov-${DOOV_INSTANCE}.loadbalancer.server.port=8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set external PostgreSQL URL}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:?set GitHub App ID}
+      GITHUB_PRIVATE_KEY_FILE: /run/app.pem
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set webhook secret}
+      DASHBOARD_ACCESS_KEY: ${DASHBOARD_ACCESS_KEY:-}
+      MCP_ACCESS_KEY: ${MCP_ACCESS_KEY:-}
+    configs:
+      - source: policy
+        target: /run/doov.yaml
+    secrets:
+      - source: github
+        target: /run/app.pem
+        uid: "10001"
+        gid: "10001"
+        mode: "0400"
+    volumes:
+      - control:/control:ro
+    healthcheck:
+      test: ["CMD", "doov", "-http-health"]
+      interval: 10s
+      timeout: 7s
+      retries: 6
+      start_period: 30s
+
+configs:
+  policy:
+    environment: DOOV_CONFIG_YAML
+secrets:
+  github:
+    environment: GITHUB_PRIVATE_KEY_PEM
+volumes:
+  control: {}
+  jobs: {}
+networks:
+  proxy:
+    external: true
+    name: ${DOOV_INSTANCE:?set a unique instance slug}

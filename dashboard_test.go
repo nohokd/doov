@@ -34,7 +34,7 @@ func TestDashboardDockerBuildContext(t *testing.T) {
 	// Require exact exceptions so secrets and unrelated files stay excluded.
 	want := []string{
 		"!*.go", "!go.mod", "!go.sum", "!doov.yaml", "!schema.sql", "!agent.sh",
-		"!dashboard.html", "!dashboard.js", "!dashboard.css",
+		"!dashboard.html", "!dashboard.js", "!dashboard.css", "!cmd/relay/main.go",
 	}
 	got := rules[1:]
 	slices.Sort(got)
