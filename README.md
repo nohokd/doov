@@ -108,9 +108,9 @@ For an external database use TLS. Store credentials in your deployment's secret 
 
 ### 6. Enable AI and live operation
 
-Set `review_model` and `coding_model` independently. Both default to direct OpenAI (`OPENAI_API_KEY`). To use DeepSeek through OpenCode Go for repairs, for example, set `coding_model: opencode-go/deepseek-v4-pro` and supply `OPENCODE_API_KEY` alongside the OpenAI key in the worker environment. Keep keys out of YAML.
+For **one Coolify application with external PostgreSQL**, use the [UI setup and Dockerfile migration guide](docs/coolify.md) and `compose.coolify.yaml`. Only the trusted broker receives model keys and Docker control (effectively host root). The app connects over a private Unix socket; agents run without external networking.
 
-Follow the [model setup and Coolify instructions](docs/operations.md#model-boundary) before enabling inference or writes. Drain old workers, rebuild and pin the shared agent image by its new digest, and configure a separate default-deny network under `sandbox.providers` for each selected provider. Test on synthetic code first.
+For [direct mode](docs/operations.md#model-boundary), drain old workers, rebuild and pin the agent by digest, supply the selected model keys to the isolated worker, and configure a separate default-deny network under `sandbox.providers` per provider. Both modes support independent `review_model` and `coding_model` choices. Keep keys out of YAML and test on synthetic code first.
 
 Test a disposable draft PR, mark it ready, and check the review and dashboard. Enable `live: true` to publish checks/labels; create labels `doov:ok`, `doov:must-fix`, `doov:human-needed`, `doov:hotfix`. Enable `repair: true` only after reviewing repair permissions. Enable `merge: true` last, once branch restrictions and candidate CI have been verified. Restart to apply configuration changes.
 

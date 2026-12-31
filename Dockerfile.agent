@@ -1,3 +1,7 @@
+FROM golang:1.27-bookworm AS relay
+COPY cmd/relay/main.go /relay.go
+RUN CGO_ENABLED=0 go build -trimpath -o /doov-relay /relay.go
+
 FROM node:22-bookworm-slim AS cli
 RUN npm install --ignore-scripts --no-audit --no-fund --prefix /cli @opencode/cli-linux-x64@2.6.4 \
  && echo '8d9d02c4bc679046fe5bf91b9f6a073b35f6a0993da8d37f72b330208cb5be77  /cli/node_modules/@opencode/cli-linux-x64/bin/opencode' | sha256sum -c -
@@ -6,7 +10,10 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git ripgrep libstdc++6 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=cli --chmod=0755 /cli/node_modules/@opencode/cli-linux-x64/bin/opencode /usr/local/bin/opencode
+COPY --from=relay --chmod=0555 /doov-relay /usr/local/bin/doov-relay
+RUN mkdir /run/doov
 COPY --chmod=0555 agent.sh /usr/local/bin/doov-agent
 WORKDIR /tmp
+LABEL io.doov.agent.protocol="unified-v1"
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "/usr/local/bin/doov-agent"]
