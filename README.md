@@ -110,7 +110,7 @@ For an external database use TLS. Store credentials in your deployment's secret 
 
 ### 6. Enable AI and live operation
 
-For **one Coolify application with external PostgreSQL**, use the [UI setup and Dockerfile migration guide](docs/coolify.md) and `compose.coolify.yaml`. Only the trusted broker receives model keys and Docker control (effectively host root). The app connects over a private Unix socket; agents run without external networking.
+For **one Coolify application with external PostgreSQL**, use the [UI setup and Dockerfile migration guide](docs/coolify.md) and `compose.prod.yaml`. Only the trusted broker receives model keys and Docker control (effectively host root). The app connects over a private Unix socket; agents run without external networking.
 
 For [direct mode](docs/operations.md#model-boundary), drain old workers, rebuild and pin the agent by digest, supply the selected model keys to the isolated worker, and configure a separate default-deny network under `sandbox.providers` per provider. Both modes support independent `review_model` and `coding_model` choices. Keep keys out of YAML and test on synthetic code first.
 

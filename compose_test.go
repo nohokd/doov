@@ -12,7 +12,7 @@ import (
 )
 
 func TestCoolifyCompose(t *testing.T) {
-	data, err := os.ReadFile("compose.coolify.yaml")
+	data, err := os.ReadFile("compose.prod.yaml")
 	must(t, err)
 	var spec map[string]any
 	must(t, yaml.Unmarshal(data, &spec))
