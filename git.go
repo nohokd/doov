@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -109,6 +110,11 @@ func (w *work) close()                             { os.RemoveAll(w.dir) }
 func (w *work) git(args ...string) (string, error) { return w.input("", args...) }
 func (w *work) input(in string, args ...string) (string, error) {
 	cmd := exec.CommandContext(w.ctx, "git", args...)
+	// A fetch or push can leave a transport helper holding the pipes open
+	// (or still writing remotely) if cancellation kills only its parent.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = w.dir
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Doov", "GIT_AUTHOR_EMAIL=doov@users.noreply.github.com", "GIT_COMMITTER_NAME=Doov", "GIT_COMMITTER_EMAIL=doov@users.noreply.github.com"}
 	if args[0] == "commit" && !w.mergeDate.IsZero() {

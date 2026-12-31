@@ -88,16 +88,23 @@ func runBroker(c Config, validate bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	s := &runnerServer{config: c, docker: d, slots: make(chan struct{}, c.Workers), gateway: startProviderGateway}
-	return s.serve(ctx, ln)
+	return s.serve(ctx, ln, drainTime)
 }
 
-func (s *runnerServer) serve(parent context.Context, ln net.Listener) error {
-	ctx, cancel := context.WithCancel(parent)
+func (s *runnerServer) serve(parent context.Context, ln net.Listener, grace time.Duration) error {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var active sync.WaitGroup
 	var conns atomic.Int32
 	server := &http.Server{
-		Handler: s, BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if parent.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			s.ServeHTTP(w, r)
+		}),
+		BaseContext:    func(net.Listener) context.Context { return ctx },
 		MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: s.config.inferenceTimeout(), WriteTimeout: s.config.inferenceTimeout() + 30*time.Second,
 		ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true,
@@ -115,9 +122,18 @@ func (s *runnerServer) serve(parent context.Context, ln net.Listener) error {
 		},
 	}
 	server.SetKeepAlivesEnabled(false)
-	stop := context.AfterFunc(ctx, func() { server.Close() })
-	defer stop()
-	err := server.Serve(ln)
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ln) }()
+	var err error
+	select {
+	case err = <-served:
+	case <-parent.Done():
+		log.Print("broker draining")
+		drain, finish := context.WithTimeout(context.Background(), grace)
+		_ = server.Shutdown(drain)
+		finish()
+		err = <-served
+	}
 	cancel()
 	server.Close()
 	active.Wait() // keep ownership until all forced removals have completed

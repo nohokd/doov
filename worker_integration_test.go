@@ -72,6 +72,11 @@ repos:
 }
 
 func (x *localWorker) agent(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "GET" && r.URL.Path == "/health" && r.Header.Get("Doov-Policy") == x.runnerPolicy() {
+		w.Header().Set("Doov-Policy", x.runnerPolicy())
+		io.WriteString(w, "ready")
+		return
+	}
 	n := int(x.requests.Add(1))
 	dir := x.t.TempDir()
 	prompt, err := extractArchive(r.Context(), r.Body, dir)

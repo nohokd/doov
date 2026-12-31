@@ -253,29 +253,54 @@ type task struct {
 	post  bool
 }
 
-func (s *Service) worker(ctx context.Context) {
-	for ctx.Err() == nil {
-		j, e := s.take(ctx)
+func (s *Service) worker(admit, work context.Context) {
+	for admit.Err() == nil {
+		var j Job
+		var e error
+		if s.runnerClient != nil {
+			e = s.runnerClient.runnerHealth(admit)
+		}
+		if e == nil {
+			j, e = s.take(admit)
+		}
 		if e != nil {
-			if !errors.Is(e, pgx.ErrNoRows) {
+			if !errors.Is(e, pgx.ErrNoRows) && e != runnerFailure && admit.Err() == nil {
 				log.Print(e)
 			}
 			select {
-			case <-ctx.Done():
+			case <-admit.Done():
 				return
 			case <-time.After(time.Second):
 			}
 			continue
 		}
-		e = s.execute(ctx, j)
+		e = s.execute(work, j)
 		if e != nil {
 			log.Printf("job %d attempt %d: %v", j.ID, j.Tries, e)
-			e = s.retry(ctx, j, e)
+			// The transaction has ended. Give bookkeeping its own deadline;
+			// if Postgres is unreachable the original lease still applies.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if work.Err() != nil && !errors.Is(e, unexpectedRef) {
+				e = s.interrupted(ctx, j, "shutdown", 0)
+			} else if errors.Is(e, runnerOffline) {
+				e = s.interrupted(ctx, j, "broker unavailable", 10)
+			} else {
+				e = s.retry(ctx, j, e)
+			}
+			cancel()
 			if e != nil {
 				log.Print(e)
 			}
 		}
 	}
+}
+
+// Refund only this claim, preserving durable dispatch markers and write holds.
+func (s *Service) interrupted(ctx context.Context, j Job, reason string, delay int) error {
+	_, err := s.db.Exec(ctx, `update jobs set state='waiting',tries=tries-1,lease=null,
+	 due=now()+$5*interval '1 second',error=$4 where id=$1 and tries=$2 and started_at=$3 and state='running'`,
+		j.ID, j.Tries, j.Started, reason, delay)
+	return err
 }
 func (s *Service) retry(ctx context.Context, j Job, cause error) error {
 	// A successful queue poll resets tries, so also fence by claim time.

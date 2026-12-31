@@ -68,11 +68,14 @@ test "$(docker inspect -f '{{.Config.Hostname}}' "$broker")" = "${broker:0:12}"
 test "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.HostConfig.NetworkMode}} {{len .Mounts}}' "$agent")" = 'exited 0 none 0'
 test "$(docker inspect -f '{{len .Config.ExposedPorts}}' "$broker")" = 0
 test "$(docker inspect -f '{{len .Config.ExposedPorts}}' "$agent")" = 0
-for i in {1..45}; do
-  if [[ $(docker inspect -f '{{.State.Health.Status}}' "$app") == healthy ]]; then break; fi
-  sleep 2
-done
-test "$(docker inspect -f '{{.State.Health.Status}}' "$app")" = healthy
+wait_healthy() {
+  for i in {1..45}; do
+    if [[ $(docker inspect -f '{{.State.Health.Status}}' "$1") == healthy ]]; then return; fi
+    sleep 2
+  done
+  return 1
+}
+wait_healthy "$app"
 docker exec "$app" sh -ec '
   test "$(id -u)" = 10001
   test ! -e /jobs
@@ -102,3 +105,26 @@ if docker exec "$app" doov -http-health; then
   exit 1
 fi
 docker exec "$app" test -r /run/app.pem
+test "$(docker inspect -f '{{.State.ExitCode}}' "$broker")" = 0
+# Simulate residue from a killed broker, scoped to this disposable project.
+orphan=$(docker create --network none --label "io.doov.runner=${project}_jobs" \
+  --entrypoint /bin/true "doov-agent-$project:unified")
+docker start "$broker"
+wait_healthy "$broker"
+if docker inspect "$orphan" >/dev/null 2>&1; then
+  echo "broker left stale agent" >&2
+  exit 1
+fi
+docker exec "$app" doov -http-health
+# Exercise Compose stop ordering with the fixture DB still up.
+dc stop app broker
+for id in "$app" "$broker"; do
+  test "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$id")" = 'exited 0'
+done
+docker start "$broker"
+wait_healthy "$broker"
+docker start "$app"
+wait_healthy "$app"
+docker exec "$app" doov -http-health
+docker exec "$broker" /tmp/smoke.test -test.v -test.run '^TestDockerAgent$' -test.timeout 120s
+test -z "$(docker ps -aq --filter "label=io.doov.runner=${project}_jobs")"
