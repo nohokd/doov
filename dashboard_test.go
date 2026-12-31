@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -54,7 +55,9 @@ func TestDashboardAuth(t *testing.T) {
 	d.register(mux)
 	req := func(method, path, body, origin string, cookie *http.Cookie) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "https://doov.example"+path, strings.NewReader(body))
-		r.Header.Set("Origin", origin)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if cookie != nil {
 			r.AddCookie(cookie)
@@ -68,16 +71,23 @@ func TestDashboardAuth(t *testing.T) {
 			t.Fatal(path, w.Code)
 		}
 	}
-	if w := req("GET", "/dashboard", "", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "Dashboard access key") {
+	w := req("GET", "/dashboard", "", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Dashboard access key") {
 		t.Fatal("login page")
 	}
-	if w := req("POST", "/dashboard/login", "key="+key, "https://evil.example", nil); w.Code != 403 {
-		t.Fatal("CSRF", w.Code)
+	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("login page Referrer-Policy = %q, want same-origin", got)
+	}
+	badOrigins := []string{"null", "", "https://evil.example"}
+	for _, origin := range badOrigins {
+		if w := req("POST", "/dashboard/login", "key="+key, origin, nil); w.Code != 403 || len(w.Result().Cookies()) != 0 {
+			t.Errorf("login with Origin %q: want 403 without cookies, got %d", origin, w.Code)
+		}
 	}
 	if w := req("POST", "/dashboard/login", "key=wrong", "https://doov.example", nil); w.Code != 401 {
 		t.Fatal("wrong key", w.Code)
 	}
-	w := req("POST", "/dashboard/login", "key="+key, "https://doov.example", nil)
+	w = req("POST", "/dashboard/login", "key="+key, "https://doov.example", nil)
 	if w.Code != 303 || len(w.Result().Cookies()) != 1 || strings.Contains(w.Header().Get("Set-Cookie"), key) {
 		t.Fatal("login failure")
 	}
@@ -85,8 +95,11 @@ func TestDashboardAuth(t *testing.T) {
 	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/dashboard" {
 		t.Fatal("unsafe cookie")
 	}
-	if w = req("GET", "/dashboard", "", "", c); !strings.Contains(w.Body.String(), "Pull request control room") {
+	if w = req("GET", "/dashboard", "", "", c); w.Code != 200 || !strings.Contains(w.Body.String(), "Pull request control room") {
 		t.Fatal("authorized page")
+	}
+	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("authenticated page Referrer-Policy = %q, want same-origin", got)
 	}
 	if w = req("GET", "/dashboard/ws", "", "https://evil.example", c); w.Code != 403 {
 		t.Fatal("cross-origin websocket", w.Code)
@@ -107,7 +120,12 @@ func TestDashboardAuth(t *testing.T) {
 	if _, ok := rotated.session(r); ok {
 		t.Fatal("rotation did not invalidate")
 	}
-	if w = req("POST", "/dashboard/logout", "", "https://doov.example", c); w.Code != 303 || w.Result().Cookies()[0].MaxAge >= 0 {
+	for _, origin := range badOrigins {
+		if w := req("POST", "/dashboard/logout", "", origin, c); w.Code != 403 || len(w.Result().Cookies()) != 0 {
+			t.Errorf("logout with Origin %q: want 403 without cookies, got %d", origin, w.Code)
+		}
+	}
+	if w = req("POST", "/dashboard/logout", "", "https://doov.example", c); w.Code != 303 || len(w.Result().Cookies()) != 1 || w.Result().Cookies()[0].MaxAge >= 0 {
 		t.Fatal("logout")
 	}
 	for i := 0; i < 8; i++ {
@@ -115,6 +133,45 @@ func TestDashboardAuth(t *testing.T) {
 	}
 	if w = req("POST", "/dashboard/login", "key=bad", "https://doov.example", nil); w.Code != 429 {
 		t.Fatal("rate limit", w.Code)
+	}
+}
+
+// Requires Python Playwright and Chromium: DASHBOARD_CHROMIUM=1 go test -run TestDashboardChromium -count=1
+func TestDashboardChromium(t *testing.T) {
+	if os.Getenv("DASHBOARD_CHROMIUM") != "1" {
+		t.Skip("set DASHBOARD_CHROMIUM=1 to exercise native browser forms")
+	}
+	key := strings.Repeat("k", 32)
+	d, err := newDashboard(&Service{}, key)
+	must(t, err)
+	mux := http.NewServeMux()
+	d.register(mux)
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	cmd := exec.CommandContext(t.Context(), "python3", "-c", `
+import os, sys
+from playwright.sync_api import sync_playwright
+
+origin, key = sys.argv[1:]
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=os.getenv("CHROMIUM_BIN"))
+    # Native forms work without the dashboard's background data requests.
+    page = browser.new_page(ignore_https_errors=True, java_script_enabled=False)
+    page.set_default_timeout(5000)
+    page.goto(origin + "/dashboard")
+    page.fill("#key", key)
+    for action in ("login", "logout"):
+        with page.expect_response(origin + "/dashboard/" + action) as post:
+            page.click(f'form[action="/dashboard/{action}"] button')
+        response = post.value
+        sent = response.request.header_value("origin")
+        assert (sent, response.status) == (origin, 303), (action, sent, response.status)
+    page.wait_for_selector("#key")
+    browser.close()
+`, server.URL, key)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Chromium: %v\n%s", err, out)
 	}
 }
 
