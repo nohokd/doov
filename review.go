@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -284,8 +286,17 @@ func (t *task) model(a PR) error {
 	return t.add("repair", a.Snapshot, nil)
 }
 func (t *task) canRepair(a PR) bool {
-	return t.Live && t.Repair && t.RepairPrefix != "" && strings.HasPrefix(a.Branch, t.RepairPrefix) && a.Cycles < 3 && a.Source == t.Repo && a.Branch != t.Target && validRef(a.Branch)
+	return t.Live && t.Repair && t.RepairPrefix != "" && strings.HasPrefix(a.Branch, t.RepairPrefix) && a.Cycles >= 0 && a.Cycles < 3 && a.Source == t.Repo && a.Branch != t.Target && validRef(a.Branch)
 }
+
+type repairWrite struct {
+	Before      PR
+	Next, Patch string
+	Date        time.Time
+	Policy      Policy
+	App         string
+}
+
 func (t *task) respond(a PR, w *work, fs []Finding, text string, usage []Usage, conflict bool) error {
 	var r Repair
 	if decode(text, &r) != nil {
@@ -294,6 +305,7 @@ func (t *task) respond(a PR, w *work, fs []Finding, text string, usage []Usage, 
 	commit := ""
 	var e error
 	if r.Patch != "" {
+		w.mergeDate = t.Started
 		commit, e = w.apply(r.Patch, conflict)
 		if e != nil {
 			return t.human(a, "Unsafe or invalid patch")
@@ -327,11 +339,89 @@ func (t *task) respond(a PR, w *work, fs []Finding, text string, usage []Usage, 
 		}
 		return t.add("verify", a.Snapshot, r.Answers)
 	}
-	if e = w.push(a.Branch, a.Head, commit); e != nil {
-		return fmt.Errorf("repair push: %w", e)
+	// Commit the validated response, charged cycle and exact push together.
+	// A retry of the push must never ask the model for another patch.
+	p := Payload{Snapshot: a.Snapshot, Push: &repairWrite{a, commit, r.Patch, t.Started, t.Policy, t.s.app}}
+	return t.exec(`insert into jobs(repo,num,kind,key,payload) values($1,$2,'push',$3,$4)`,
+		t.Repo, a.Num, fmt.Sprintf("push:%d", id), p)
+}
+
+func (t *task) writeRepair() error {
+	p := t.Push
+	if p == nil || p.App != t.s.app || !reflect.DeepEqual(p.Policy, t.Policy) || !t.canRepair(p.Before) ||
+		p.Before.Snapshot != t.Snapshot || t.N != t.Snapshot.Num || !t.Snapshot.Ready || t.Snapshot.Target != t.Target ||
+		(p.Before.Status != "repair" && p.Before.Status != "conflict") || p.Before.Expected != "" ||
+		!sha.MatchString(t.Snapshot.Head) || t.Snapshot.Head == absent || p.Patch == "" ||
+		p.Date.IsZero() || !sha.MatchString(p.Next) || p.Next == absent || p.Next == t.Snapshot.Head {
+		return errors.New("missing or changed repair authorization")
+	}
+	a, e := t.load(t.N)
+	if e != nil {
+		return e
+	}
+	want := p.Before
+	want.Cycles++
+	want.Expected = p.Next
+	if a != want {
+		return errors.New("repair state changed")
+	}
+	w, e := t.newWork()
+	if e != nil {
+		return e
+	}
+	defer w.close()
+	done, e := w.applied(a.Branch, a.Head, p.Next)
+	if e != nil {
+		return e
+	}
+	if !done {
+		if e = t.rebuildRepair(w, a); errors.Is(e, stale) {
+			// A queued invalidation must be free to run. Keep the attempt
+			// history, but don't claim a push or authorize a different tip.
+			if e = t.status(a.Snapshot, "stale"); e != nil {
+				return e
+			}
+			return t.add("sync", a.Snapshot, nil)
+		} else if e != nil {
+			return e
+		}
+		if e = w.confirm(a.Branch, a.Head, p.Next, w.push(a.Branch, a.Head, p.Next)); e != nil {
+			return e
+		}
 	}
 	if e = t.status(a.Snapshot, "pushed"); e != nil {
 		return e
 	}
 	return t.add("sync", a.Snapshot, nil)
+}
+
+func (t *task) rebuildRepair(w *work, a PR) error {
+	if e := w.fetchSnapshot(a.Snapshot); e != nil {
+		return e
+	}
+	if path, e := w.risk(a.Snapshot); e != nil {
+		return e
+	} else if path != "" {
+		return errors.New("protected repair head")
+	}
+	if _, e := w.git("checkout", "-q", "--detach", a.Head); e != nil {
+		return e
+	}
+	conflict := a.Status == "conflict"
+	if conflict {
+		if bad, e := w.merge(a.Base); e != nil {
+			return e
+		} else if !bad {
+			return errors.New("missing repair conflict")
+		}
+	}
+	w.mergeDate = t.Push.Date
+	h, e := w.apply(t.Push.Patch, conflict)
+	if e != nil {
+		return e
+	}
+	if h != a.Expected {
+		return errors.New("repair rebuild differs from authorized commit")
+	}
+	return t.fresh(a.Snapshot)
 }

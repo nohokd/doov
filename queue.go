@@ -148,17 +148,8 @@ func (t *task) eligible(a PR) (bool, error) {
 	if e != nil {
 		return false, e
 	}
-	found := false
-	for _, run := range runs {
-		if run.Name != "doov/review" || fmt.Sprint(run.App.ID) != t.s.app {
-			continue
-		}
-		if found || run.ID != a.Check || run.Head != a.Head || run.Conclusion != "success" || run.Status != "completed" {
-			return false, nil
-		}
-		found = true
-	}
-	if !found {
+	run, found := latestReview(runs, t.s.app, a.Head)
+	if !found || run.ID != a.Check || run.Conclusion != "success" || run.Status != "completed" {
 		return false, nil
 	}
 	var active bool

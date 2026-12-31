@@ -151,6 +151,8 @@ type Payload struct {
 	Snapshot Snapshot
 	Answers  []Answer
 	Write    *candidateWrite `json:",omitempty"`
+	Push     *repairWrite    `json:",omitempty"`
+	External string          `json:",omitempty"`
 }
 
 func enqueue(ctx context.Context, tx pgx.Tx, repo string, n int, kind, key string, p Payload) error {
@@ -173,9 +175,13 @@ const modelKinds = `('review','verify','repair','conflict')`
 const claim = `with active as materialized (
  select repo,num,kind,started_at,payload #>> '{Snapshot,Branch}' as branch
  from jobs where state='running'
+), pr_writes as materialized (
+ select repo,num,id,kind,payload #>> '{Snapshot,Branch}' as branch
+ from jobs where kind in ('push','pending') and state<>'done'
 ), first_control as (
- select distinct on (repo) repo,due,id from jobs
+ select distinct on (repo) repo,due,id from jobs j
  where state='waiting' and due<=statement_timestamp() and kind not in ` + modelKinds + `
+ and not exists (select from pr_writes w where w.repo=j.repo and w.num=j.num and w.id<>j.id)
  order by repo,due,id
 ), available as (
  select j.id from jobs j left join first_control c on c.repo=j.repo
@@ -184,6 +190,10 @@ const claim = `with active as materialized (
  -- An exhausted write holds this repository for operator inspection.
  and not exists (select from jobs w where w.repo=j.repo and w.id<>j.id
                  and w.kind in ('create','advance') and w.state<>'done')
+ -- A delayed PR write must settle before another reset or branch writer.
+ and not exists (select from pr_writes w where w.repo=j.repo and w.id<>j.id
+                 and (w.num=j.num or (w.kind='push' and j.kind in ('repair','conflict')
+                      and w.branch=j.payload #>> '{Snapshot,Branch}')))
  and (select count(*) from active) < $2
  and case
    when j.kind in ('review','verify') then (select count(*) from active where kind in ('review','verify')) < $3
@@ -240,6 +250,7 @@ type task struct {
 	s     *Service
 	gh    github
 	again bool
+	post  bool
 }
 
 func (s *Service) worker(ctx context.Context) {
@@ -276,7 +287,8 @@ func (s *Service) retry(ctx context.Context, j Job, cause error) error {
 func (s *Service) execute(parent context.Context, j Job) error {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(s.Timeout)*time.Second)
 	defer cancel()
-	return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+	t := task{Context: ctx, Job: j, Policy: s.Repos[j.Repo], s: s}
+	execute := func(tx pgx.Tx) error {
 		// Execute only the locked payload, with a full job timeout left on
 		// the lease. The branch used for admission must match Go's decoding.
 		var p Payload
@@ -290,24 +302,35 @@ func (s *Service) execute(parent context.Context, j Job) error {
 		if branch != p.Snapshot.Branch {
 			return errors.New("job branch mismatch")
 		}
-		j.Payload = p
-		t := task{Context: ctx, Tx: tx, Job: j, Policy: s.Repos[j.Repo], s: s}
+		t.Tx, t.Payload = tx, p
 		if t.Installation == 0 {
 			return errors.New("repository disabled")
 		}
-		g, e := s.login(ctx, j.Repo)
-		if e != nil {
+		if !t.post {
+			g, e := s.login(ctx, j.Repo)
+			if e != nil {
+				return e
+			}
+			t.gh = g
+		}
+		if e := t.run(); e != nil {
 			return e
 		}
-		t.gh = g
-		if e = t.run(); e != nil {
-			return e
+		if t.post && p.External == "" {
+			return nil // commit the external ID before sending the POST
 		}
 		if t.again {
 			return t.exec(`update jobs set state='waiting',due=clock_timestamp()+interval '45 seconds',tries=0 where id=$1`, j.ID)
 		}
 		return t.exec(`update jobs set state='done' where id=$1`, j.ID)
-	})
+	}
+	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	if e := pgx.BeginTxFunc(ctx, s.db, opts, execute); e != nil || !t.post {
+		return e
+	}
+	// Re-lock and fence the same claim. Another execution can only look up
+	// the committed ID, even if the job's retry count is later reset.
+	return pgx.BeginTxFunc(ctx, s.db, opts, execute)
 }
 func (t *task) exec(q string, args ...any) error  { _, e := t.Exec(t.Context, q, args...); return e }
 func (t *task) row(q string, args ...any) pgx.Row { return t.QueryRow(t.Context, q, args...) }
@@ -341,6 +364,10 @@ func (t *task) run() error {
 		return t.queue()
 	case "create", "advance":
 		return t.writeCandidate()
+	case "push":
+		return t.writeRepair()
+	case "pending":
+		return t.pendingReview()
 	case "review", "verify", "repair", "conflict", "sync", "invalidate", "command":
 	default:
 		return fmt.Errorf("unknown job kind %q", t.Kind)
@@ -357,6 +384,11 @@ func (t *task) run() error {
 	// receipt commits. Neither should reset or re-review the merged head.
 	if a.Status == "merged" && a.Head == s.Head {
 		return nil
+	}
+	// A base change or a draft event can arrive while the PR API still
+	// reports the pre-push head. Don't reset away the expected successor.
+	if a.Status == "pushed" && a.Expected != "" && a.Head == s.Head {
+		return errors.New("waiting for repair head to become visible")
 	}
 	switch t.Kind {
 	case "review", "verify", "repair", "conflict":
@@ -376,7 +408,7 @@ func (t *task) run() error {
 		a.Ready = false
 		return t.reset(a, s)
 	}
-	if a.Snapshot != s {
+	if a.Snapshot != s || t.Kind == "sync" && (a.Status == "stale" || t.Live && a.Status == "review" && a.Check == 0) {
 		if e = t.reset(a, s); e != nil {
 			return e
 		}
@@ -393,9 +425,6 @@ func (t *task) run() error {
 	}
 	if t.Kind == "command" {
 		return t.command(a)
-	}
-	if t.Kind == "sync" && a.Status == "pushed" && a.Expected != "" && a.Head != a.Expected {
-		return errors.New("waiting for repair head to become visible")
 	}
 	return nil
 }

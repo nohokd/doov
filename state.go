@@ -64,9 +64,11 @@ func (t *task) reset(old PR, s Snapshot) error {
 	}
 	status := "inactive"
 	cycles := 0
-	var id int64
-	if t.Live && old.Check > 0 && old.Status != "merged" && (!s.Ready || old.Head != s.Head) {
-		if _, e := t.gh.check(t.Context, old.Head, old.Check, "STALE", "PR closed, draft, retargeted or superseded"); e != nil && !errors.Is(e, notFound) {
+	if old.Expected == s.Head || old.Head == s.Head {
+		cycles = old.Cycles
+	}
+	if t.Live && old.Check > 0 && old.Status != "merged" && (!s.Ready || old.Head != s.Head || old.Status == "review") {
+		if e := t.complete(old.Head, old.Check, "STALE", "PR closed, draft, retargeted or superseded"); e != nil && !errors.Is(e, notFound) {
 			return e
 		}
 	}
@@ -75,39 +77,100 @@ func (t *task) reset(old PR, s Snapshot) error {
 		if old.Status == "investigate" && old.Head == s.Head {
 			status = "investigate"
 		}
-		if old.Expected == s.Head || old.Head == s.Head && old.Ready {
-			cycles = old.Cycles
-		}
 		if t.Live {
 			if e := t.fresh(s); e != nil {
 				return e
-			}
-			var e error
-			id, e = t.gh.check(t.Context, s.Head, 0, "", "")
-			if e != nil {
-				return e
-			}
-			if status == "investigate" {
-				if _, e = t.gh.check(t.Context, s.Head, id, status, "Investigation required; retry after resolution"); e != nil {
-					return e
-				}
 			}
 		}
 	}
 	if e := t.exec(`insert into prs(repo,num,snapshot,status,cycles,check_id,generation) values($1,$2,$3,$4,$5,$6,$8)
  on conflict(repo,num) do update set snapshot=$3,status=$4,cycles=$5,check_id=$6,generation=greatest(prs.generation,$8),expected='',skip_gate='',hot=$7 and prs.hot,solo=$7 and prs.solo,
- ticket=case when $7 then prs.ticket else excluded.ticket end`, t.Repo, s.Num, s, status, cycles, id, old.Ready && old.Head == s.Head && s.Ready, t.ID); e != nil {
+ ticket=case when $7 then prs.ticket else excluded.ticket end`, t.Repo, s.Num, s, status, cycles, 0, old.Ready && old.Head == s.Head && s.Ready, t.ID); e != nil {
 		return e
 	}
 	if t.Live {
 		if e := t.add("labels", s, nil); e != nil {
 			return e
 		}
+		if s.Ready {
+			return t.add("pending", s, nil)
+		}
 	}
 	if status == "review" {
 		return t.add("review", s, nil)
 	}
 	return nil
+}
+
+// A check's external_id is a correlation key, not a GitHub uniqueness
+// constraint. Only the execution that saved it may POST. An empty list after a
+// timeout could mean the accepted write isn't visible yet.
+func (t *task) pendingReview() error {
+	a, e := t.load(t.N)
+	if e != nil {
+		return e
+	}
+	if !t.Live || a.Num != t.N || a.Snapshot != t.Snapshot || !a.Ready || t.ID < a.Generation ||
+		a.Check != 0 || (a.Status != "review" && a.Status != "investigate") {
+		return errors.New("pending review state changed")
+	}
+	external := fmt.Sprintf("doov:review:%s:%d:%d:%d:%s:%s", t.s.app, a.Num, a.Generation, t.ID, a.Head, a.Base)
+	if t.External == "" {
+		if t.post {
+			return errors.New("missing review dispatch")
+		}
+		if e = t.fresh(a.Snapshot); errors.Is(e, stale) {
+			return t.add("sync", a.Snapshot, nil)
+		} else if e != nil {
+			return e
+		}
+		t.post = true
+		return t.exec(`update jobs set payload=jsonb_set(payload,'{External}',to_jsonb($2::text)) where id=$1`, t.ID, external)
+	}
+	if t.External != external {
+		return errors.New("review dispatch mismatch")
+	}
+	var runs []checkRun
+	if t.post {
+		run, err := t.gh.createReview(t.Context, a.Head, external)
+		if err != nil {
+			return err
+		}
+		runs = []checkRun{run}
+	} else {
+		runs, e = t.gh.latest(t.Context, a.Head)
+		if e != nil {
+			return e
+		}
+	}
+	run, ok := latestReview(runs, t.s.app, a.Head)
+	failed := !t.post && run.Status == "completed" && run.Conclusion == "failure"
+	if !ok || run.External != external || !failed && (run.Status != "in_progress" || run.Conclusion != "") {
+		return errors.New("cannot confirm exact pending review")
+	}
+	if e = t.fresh(a.Snapshot); errors.Is(e, stale) {
+		if !failed {
+			if e = t.complete(a.Head, run.ID, "STALE", "PR changed before review"); e != nil {
+				return e
+			}
+		}
+		return t.add("sync", a.Snapshot, nil)
+	} else if e != nil {
+		return e
+	}
+	if e = t.exec(`update prs set check_id=$3 where repo=$1 and num=$2`, t.Repo, a.Num, run.ID); e != nil {
+		return e
+	}
+	if a.Status == "investigate" {
+		if failed {
+			return nil
+		}
+		return t.complete(a.Head, run.ID, a.Status, "Investigation required; retry after resolution")
+	}
+	if failed {
+		return errors.New("pending review already failed")
+	}
+	return t.add("review", a.Snapshot, nil)
 }
 func (t *task) record(s Snapshot, role string, result any) (int64, error) {
 	var id int64
@@ -118,6 +181,18 @@ func (t *task) status(s Snapshot, status string) error {
 	return t.exec(`update prs set status=$3 where repo=$1 and num=$2`, t.Repo, s.Num, status)
 }
 func (t *task) publish(a PR, status, text string) error {
+	if t.Live && status == "OK" {
+		runs, e := t.gh.latest(t.Context, a.Head)
+		if e != nil {
+			return e
+		}
+		run, ok := latestReview(runs, t.s.app, a.Head)
+		pending := run.Status == "in_progress" && run.Conclusion == ""
+		completed := run.Status == "completed" && (run.Conclusion == "success" || run.Conclusion == "failure")
+		if !ok || run.ID != a.Check || !pending && !completed {
+			return errors.New("review check superseded")
+		}
+	}
 	if e := t.fresh(a.Snapshot); e != nil {
 		return e
 	}
@@ -125,16 +200,10 @@ func (t *task) publish(a PR, status, text string) error {
 		return e
 	}
 	if t.Live {
-		id, e := t.gh.check(t.Context, a.Head, a.Check, status, text)
-		if e != nil {
+		if e := t.complete(a.Head, a.Check, status, text); e != nil {
 			return e
 		}
-		if id != a.Check {
-			if e = t.exec(`update prs set check_id=$3 where repo=$1 and num=$2`, t.Repo, a.Num, id); e != nil {
-				return e
-			}
-		}
-		if e = t.add("labels", a.Snapshot, nil); e != nil {
+		if e := t.add("labels", a.Snapshot, nil); e != nil {
 			return e
 		}
 	}
@@ -180,7 +249,13 @@ func (t *task) command(a PR) error {
 		}
 	case "retry":
 		if a.Generation != t.ID || a.Status != "review" {
-			if e = t.reset(PR{}, a.Snapshot); e != nil {
+			// Start a new budget, but retire any still-pending check.
+			var old PR
+			if a.Status == "review" {
+				old = a
+				old.Ready, old.Cycles = false, 0
+			}
+			if e = t.reset(old, a.Snapshot); e != nil {
 				return e
 			}
 		}
