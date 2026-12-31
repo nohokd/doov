@@ -43,7 +43,7 @@ networks:
     internal: true
 YAML
 dc() {
-  "${compose[@]}" --env-file /dev/null -p "$project" -f compose.coolify.yaml -f "$tmp/fixture.yaml" "$@"
+  "${compose[@]}" --env-file /dev/null -p "$project" -f compose.prod.yaml -f "$tmp/fixture.yaml" "$@"
 }
 cleanup() {
   docker ps -aq --filter "label=io.doov.runner=${project}_jobs" | xargs -r docker rm -f
@@ -55,7 +55,7 @@ cleanup() {
 docker version
 "${compose[@]}" version
 "${compose[@]}" --env-file /dev/null -f compose.yaml --profile app config -q
-"${compose[@]}" --env-file /dev/null -f compose.coolify.yaml config -q
+"${compose[@]}" --env-file /dev/null -f compose.prod.yaml config -q
 CGO_ENABLED=0 go test -tags dockersmoke -c -o "$tmp/smoke.test" .
 docker network create --internal "$project"
 trap cleanup EXIT

@@ -1,6 +1,6 @@
 # One Coolify application, external PostgreSQL
 
-Use `compose.coolify.yaml` from a reviewed, protected Git revision. This is a
+Use `compose.prod.yaml` from a reviewed, protected Git revision. This is a
 Git-based Docker Compose **Application** on one dedicated Linux/amd64 server.
 The existing PostgreSQL 17+ database stays outside the application. No SSH,
 host file uploads, registry push, separate agent deployment or provider
@@ -44,7 +44,7 @@ quotas, host resource limits, egress controls and synthetic test data first.
 1. In the destination project/environment choose **New Resource → Application**
    and the Git source, trusted branch and server. Choose **Docker Compose** as
    build pack, **Base Directory** `/`, **Docker Compose Location**
-   `/compose.coolify.yaml`. Save and load the file. Leave auto-deploy and
+   `/compose.prod.yaml`. Save and load the file. Leave auto-deploy and
    previews off. For migration, do not start this application yet.
 2. Under **Advanced → Docker compose → Compose deployment** select **Raw
    (deploy file as-is)**. Under **Advanced → Build** choose **Build arguments →
