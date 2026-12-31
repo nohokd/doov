@@ -117,12 +117,19 @@ quotas, host resource limits, egress controls and synthetic test data first.
    at `https://YOUR_HOST/webhook` with JSON and the matching secret. Check
    delivery status and a disposable review before enabling writes.
 
-## Cutover from a Dockerfile resource and rollback
+## Manual drained upgrade, cutover and rollback
+
+**Use a manual stop-before-start upgrade.** Rolling replacement on Coolify
+has not been verified. Keep automatic deployments disabled until a disposable
+Coolify test confirms signal delivery, stop order, grace periods and recovery
+with active and queued work.
 
 1. Back up the external DB and record the prior trusted revision, policy,
    secret references, webhook and domain. Disable automatic deployments and
    pause webhook delivery/admission. Drain queued work and running jobs; check
-   for pending repairs, merges and retries. A new app can immediately claim
+   for pending repairs, merges and retries using the
+   [drain queries](operations.md#planned-stops-and-interruption-recovery).
+   A new app can immediately claim
    existing work, even before DNS changes.
 2. **Stop the old resource**, verify all old workers and agents have stopped,
    and detach its proxy route before reusing the hostname. Never run old and
@@ -135,6 +142,16 @@ quotas, host resource limits, egress controls and synthetic test data first.
    pause and drain again, stop the new resource first, verify schema and agent
    compatibility, then restore the old configuration and route and start only
    the old resource.
+
+Compose's `app` dependency on `broker` puts app shutdown first. Keep the
+database and broker available while the app drains (90s stop grace). Then
+stop the broker (105s stop grace). On SIGTERM the broker stops accepting
+requests, gives active requests up to 45s, then cancels and removes agents
+before releasing the volume locks. Avoid shorter platform stop timeouts.
+After a forced stop, retain both volumes: the broker reconciles its own
+labelled containers and staging directories before opening the socket.
+Verify broker health, then app health, and check for expired or dead jobs
+and unexpected surviving containers before restoring traffic.
 
 ## What to check if readiness fails
 
@@ -166,7 +183,8 @@ to use a standalone Compose binary. Use no credentials or production data.
 The script builds the images, adds a temporary PostgreSQL fixture and internal
 networks, generates a disposable RSA key, probes health and runs the real agent
 through the broker launch code against a local TLS fixture. It tests a wrong
-tag and broker loss and removes its own test project and volumes. This does
+tag, broker loss, stale agent removal, ordered stop and restart, and a
+second isolated inference. It removes its own test project and volumes. This does
 not exercise Coolify, public TLS, GitHub or live providers. The
 [CI workflow](../.github/workflows/coolify-smoke.yml) runs these checks on
 a disposable GitHub-hosted runner.

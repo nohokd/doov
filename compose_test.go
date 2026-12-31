@@ -32,7 +32,9 @@ func TestCoolifyCompose(t *testing.T) {
 	agent := services["agent"].(map[string]any)
 	// Keep service options closed: no env_file, hostname overrides, host
 	// ports, privilege escalation, inherited mounts or alternate networks.
-	check(keys(app), "build cap_drop command configs depends_on environment expose healthcheck labels networks restart secrets security_opt user volumes")
+	check(keys(app), "build cap_drop command configs depends_on environment expose healthcheck labels networks restart secrets security_opt stop_grace_period user volumes")
+	check(app["stop_grace_period"], "90s")
+	check(broker["stop_grace_period"], "105s")
 	check(keys(broker), "build command configs depends_on environment healthcheck restart stop_grace_period user volumes")
 	check(keys(agent), "build cap_drop entrypoint image network_mode pull_policy read_only restart security_opt")
 	check(app["user"], "10001:10001")
