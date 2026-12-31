@@ -11,8 +11,9 @@ import (
 )
 
 type Sandbox struct {
-	Image     string
-	Providers map[string]*Provider
+	RunnerSocket string `yaml:"runner_socket"`
+	Image        string
+	Providers    map[string]*Provider
 	// Legacy OpenAI-only configuration.
 	Network string
 	KeyFile string `yaml:"key_file"`
@@ -31,6 +32,7 @@ var (
 	modelPart    = regexp.MustCompile(`^[a-zA-Z0-9][\w.-]*$`)
 	networkName  = regexp.MustCompile(`^doov-model-[a-z0-9][a-z0-9_-]*$`)
 	keyPath      = regexp.MustCompile(`^/etc/doov/model/[a-zA-Z0-9_-]+\.key$`)
+	socketPath   = regexp.MustCompile(`^(/[a-zA-Z0-9_-]+)+/[a-zA-Z0-9_-]+\.sock$`)
 	badSandbox   = errors.New("invalid sandbox image, provider networks or legacy key configuration")
 	badKey       = errors.New("missing, invalid or ambiguous model credential")
 )
@@ -44,6 +46,13 @@ func (s Sandbox) route(model string) (modelRoute, error) {
 	if env == "" || provider == "openai" && !hasVariant ||
 		!modelPart.MatchString(name) || hasVariant && !modelPart.MatchString(variant) {
 		return modelRoute{}, errors.New("expected openai/<model>#variant or opencode-go/<model>[#variant]")
+	}
+	if s.RunnerSocket != "" {
+		if !socketPath.MatchString(s.RunnerSocket) || len(s.RunnerSocket) > 100 || len(model) > 256 ||
+			s.Image != "" || s.Network != "" || s.KeyFile != "" || s.Providers != nil {
+			return modelRoute{}, badSandbox
+		}
+		return modelRoute{keyEnv: env}, nil
 	}
 	if s.Image == "" && s.Network == "" && s.KeyFile == "" && s.Providers == nil {
 		return modelRoute{}, nil
@@ -70,11 +79,28 @@ func (s Sandbox) route(model string) (modelRoute, error) {
 	return modelRoute{network: s.Providers[provider].Network, keyEnv: env}, nil
 }
 
+func (s Sandbox) enabled() bool { return s.Image != "" || s.RunnerSocket != "" }
+
 func (c Config) checkModelKeys() error {
+	if c.Sandbox.RunnerSocket != "" {
+		for _, name := range []string{"OPENAI_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "DOCKER_HOST", "DOCKER_CONTEXT"} {
+			if _, set := os.LookupEnv(name); set {
+				return errors.New("runner client must have no provider credentials or Docker access")
+			}
+		}
+		if _, err := os.Stat("/var/run/docker.sock"); !os.IsNotExist(err) || os.Geteuid() == 0 {
+			return errors.New("runner client requires non-root service without Docker socket")
+		}
+		return nil
+	}
+	return c.checkLocalKeys()
+}
+
+func (c Config) checkLocalKeys() error {
 	if _, set := os.LookupEnv("DEEPSEEK_API_KEY"); set {
 		return errors.New("direct DeepSeek credentials are unsupported; use OpenCode Go")
 	}
-	if c.Sandbox.Image == "" {
+	if !c.Sandbox.enabled() {
 		return nil
 	}
 	for _, model := range []string{c.Review, c.Coding} {

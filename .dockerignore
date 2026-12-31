@@ -8,3 +8,4 @@
 !dashboard.js
 !dashboard.css
 !agent.sh
+!cmd/relay/main.go
