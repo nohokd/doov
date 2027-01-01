@@ -224,23 +224,62 @@ func (t *task) human(a PR, why string) error {
 	}
 	return t.publish(a, "HUMAN_NEEDED", why)
 }
-func (t *task) command(a PR) error {
+func (t *task) commandAllowed(c Command, a PR) bool {
+	switch c.Action {
+	case "approve":
+		return a.Status == "HUMAN_NEEDED" && (!t.Live || a.Check > 0)
+	case "break-glass":
+		return a.Status == "OK" && (!t.Live || a.Check > 0) &&
+			(c.Skip == "candidate" || c.Skip == "prerequisites") &&
+			slices.Contains(t.AllowSkip, c.Skip) && strings.TrimSpace(c.Reason) != ""
+	case "retry", "hotfix":
+		return a.Status != "merged" && a.Status != "pushed"
+	}
+	return false
+}
+
+func (t *task) command() error {
 	c := t.Command
-	if c.Head != a.Head || c.Actor == "" {
+	if !t.Snapshot.Ready || t.Snapshot.Num != t.N || c.Head != t.Snapshot.Head || c.Actor == "" {
+		return nil
+	}
+	a, e := t.load(t.N)
+	if e != nil {
+		return e
+	}
+	bound := t.CommandReview
+	if bound == nil {
+		if a.Num != 0 {
+			return nil // an untracked command cannot act on a later review
+		}
+		a.Snapshot = t.Snapshot
+	} else if a.Snapshot != t.Snapshot || a.Generation != bound.Generation || a.Check != bound.CheckID || t.ID < a.Generation {
+		return nil
+	}
+	if !t.commandAllowed(c, a) {
 		return nil
 	}
 	ok, e := t.gh.authorized(t.Context, c.Actor)
 	if e != nil || !ok {
 		return e
 	}
-	if e = t.fresh(a.Snapshot); e != nil {
+	if c.Action == "break-glass" && t.Live {
+		runs, e := t.gh.latest(t.Context, a.Head)
+		if e != nil {
+			return e
+		}
+		run, found := latestReview(runs, t.s.app, a.Head)
+		if !found || run.ID != a.Check || run.Status != "completed" || run.Conclusion != "success" {
+			return nil
+		}
+	}
+	if e = t.fresh(a.Snapshot); errors.Is(e, stale) {
+		return nil
+	} else if e != nil {
 		return e
 	}
 	switch c.Action {
 	case "approve":
-		if a.Status != "HUMAN_NEEDED" {
-			return nil
-		}
 		if e = t.clear(a.Num); e != nil {
 			return e
 		}
@@ -248,20 +287,20 @@ func (t *task) command(a PR) error {
 			return e
 		}
 	case "retry":
-		if a.Generation != t.ID || a.Status != "review" {
-			// Start a new budget, but retire any still-pending check.
-			var old PR
-			if a.Status == "review" {
-				old = a
-				old.Ready, old.Cycles = false, 0
-			}
-			if e = t.reset(old, a.Snapshot); e != nil {
-				return e
-			}
+		// Start a new budget, but retire any still-pending check.
+		var old PR
+		if a.Status == "review" {
+			old = a
+			old.Ready, old.Cycles = false, 0
+		}
+		if e = t.reset(old, a.Snapshot); e != nil {
+			return e
 		}
 	case "break-glass", "hotfix":
-		if c.Action == "break-glass" && (!slices.Contains(t.AllowSkip, c.Skip) || strings.TrimSpace(c.Reason) == "" || a.Status != "OK") {
-			return nil
+		if bound == nil {
+			if e = t.reset(PR{}, a.Snapshot); e != nil {
+				return e
+			}
 		}
 		if e = t.invalidate(0); e != nil {
 			return e
@@ -274,14 +313,12 @@ func (t *task) command(a PR) error {
 				return e
 			}
 		}
-	default:
-		return fmt.Errorf("unknown command")
 	}
 	// A new review check (including after draft/retry) revokes acceptance.
 	_, e = t.record(a.Snapshot, "maintainer", struct {
 		Command
-		CheckID int64
-	}{c, a.Check})
+		commandReview
+	}{c, commandReview{Generation: a.Generation, CheckID: a.Check}})
 	return e
 }
 func (t *task) clear(n int) error {
