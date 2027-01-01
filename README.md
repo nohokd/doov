@@ -124,12 +124,12 @@ Connect an MCP client supporting Streamable HTTP to `https://your-doov-host.exam
 
 Open PRs as drafts, then mark them ready. Doov reviews every new head. Maintainers can comment:
 
-- `/doov approve SHA` – authorize a human-needed review.
-- `/doov retry SHA` – request a fresh review.
-- `/doov hotfix SHA` – priority, single-PR candidate.
-- `/doov break-glass SHA candidate incident reason` – skip one explicitly allowed gate group on an approved head (disabled by default).
+- `/doov approve` – authorize a human-needed review.
+- `/doov retry` – request a fresh review, including for a PR Doov hasn't tracked yet.
+- `/doov hotfix` – request priority and a single-PR candidate.
+- `/doov break-glass candidate incident reason` – on an approved revision, skip one explicitly allowed gate group (`candidate` or `prerequisites`). A reason is required; skips are disabled by default.
 
-Use the exact full head SHA. See [commands and safety rules](docs/operations.md#review-and-commands).
+Doov binds the PR revision when it receives the signed comment webhook. If the head, base, or tracked review changes before execution, post a new comment. You can still put the full lowercase 40-character head SHA after the command name, for example `/doov approve SHA` or `/doov break-glass SHA prerequisites incident reason`. Only humans with repository `maintain` or `admin` permission can act. See [commands and safety rules](docs/operations.md#review-and-commands) for the audit record.
 
 ### Repository review guidance (optional)
 

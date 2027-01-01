@@ -44,7 +44,7 @@ Copy `doov.yaml` to `local.yaml` outside any reviewed checkout. Set exact case-s
 
 After supplying those values for a **test** installation, run `go run . -config local.yaml` or `DOOV_CONFIG=./local.yaml docker compose --profile app up --build`. Compose binds loopback and deliberately has no Docker control socket, agent image or model proxy. It supports advisory webhook/database testing. Keep secrets outside the build context; never commit private keys, populated environment files or database dumps.
 
-Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL and, when configured, the private runner socket. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard or MCP enables a shared inventory scan for display only.
+Serve `POST /webhook` behind HTTPS. `GET /health` checks PostgreSQL and, when configured, the private runner socket. Use JSON webhooks, HMAC-SHA256 and delivery IDs. Subscribe to pull requests, pushes, issue comments, check runs and workflow runs. The receiver commits delivery and work together before returning 202. Redeliver failed requests; if an untracked PR's command snapshot lookup failed, post a new comment instead. No automatic admission scan: existing PRs need a new event or `/doov retry`. The optional dashboard or MCP enables a shared inventory scan for display only.
 
 ## GitHub setup and trust
 
@@ -128,14 +128,26 @@ Pre-create `doov:ok`, `doov:must-fix`, `doov:human-needed` and optionally `doov:
 
 The strict review contract is in `review.go`: `Verdict` (`OK`, `MUST_FIX`, `HUMAN_NEEDED`), `Findings` (stable `ID`, `blocker` or `warning` severity, `Path`, `Line`, `Reason`, `EvidenceText`) and `Resolved` (ID and current location/reason). Every prior active blocker must remain or be explicitly resolved for automatic success. Warnings alone pass. Repair must answer each blocker with a fix or challenge, code evidence and, for fixes, test evidence and a patch. The service creates the commit, tracks attempts by ID and sends challenges to an independent read-only verifier. A pushed fix triggers fresh review. Three repair rounds per automated chain, then escalation. Test claims and semantic rebuttals require independent scrutiny; actual merge CI is a separate gate.
 
-Only human users with GitHub `maintain` or `admin` authority can send these as **new PR comments**. Replace `SHA` with the full current lowercase 40-digit head. Commands, actor, reason and exact snapshot are recorded in `runs`.
+Only human users with GitHub `maintain` or `admin` authority can act using these **new PR comments**.
 
 | Command | Effect |
 | --- | --- |
-| `/doov approve SHA` | Explicit human acceptance of `HUMAN_NEEDED`, including direct protected changes and unresolved findings. Cannot clear a composition hold. |
-| `/doov retry SHA` | Start a fresh review after investigation or operational failure. Resets the repair budget. |
-| `/doov hotfix SHA` | Promote this head to solo priority; applying `doov:hotfix` has the same effect. |
-| `/doov break-glass SHA candidate incident reason` | On an already approved head, expedite and skip **one** gate group (`candidate` or `prerequisites`) explicitly in `allow_skip`, empty by default. |
+| `/doov approve` | Explicit human acceptance of `HUMAN_NEEDED`, including direct protected changes and unresolved findings. Cannot clear a composition hold. |
+| `/doov retry` | Start a fresh review, including for a previously untracked PR. Resets the repair budget. |
+| `/doov hotfix` | Promote this revision to solo priority; applying `doov:hotfix` has the same effect. |
+| `/doov break-glass candidate incident reason` | On an already approved revision, expedite and skip **one** gate group (`candidate` or `prerequisites`) explicitly in `allow_skip`, empty by default. A nonempty reason is required. |
+
+The full lowercase 40-character head SHA is optional after the command name: `/doov approve SHA`, `/doov retry SHA`, `/doov hotfix SHA`, or `/doov break-glass SHA prerequisites incident reason`. Replace `SHA` with the exact head; abbreviated or malformed SHAs are rejected.
+
+During signed webhook ingestion, Doov pins the tracked PR snapshot (head, base, source repository and branch, target branch, and readiness) and its review generation and check ID. To start tracking a PR via retry or hotfix, the receiver reads the snapshot from GitHub before queuing the command. The worker rechecks the actor's permission and requires the same GitHub snapshot and, for a tracked PR, the same stored review generation and check ID. An untracked command cannot take over a review created in the meantime. After a revision or review change, or a failed ingestion lookup, post a new comment. Redelivery does not rebind a command. Jobs queued before this upgrade without a bound snapshot cannot act.
+
+Each applied command writes a `runs` row with `role='maintainer'`, the repository, PR number, exact `head` and `base`, and a `result` containing `Actor`, `Action`, resolved `Head`, `Skip`, `Reason`, `Generation`, and `CheckID`. `Skip` and `Reason` are empty for ordinary commands; `Generation` and `CheckID` identify the prior review (both zero for an untracked PR).
+
+For example, `/doov break-glass candidate incident 123` on PR 7 in `org/project` can produce a row with `repo='org/project'`, `num=7`, `head='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'`, `base='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'`, and this `result`:
+
+```json
+{"Actor":"alice","Action":"break-glass","Head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Skip":"candidate","Reason":"incident 123","Generation":1,"CheckID":42}
+```
 
 Break-glass cannot skip review, conflict-free composition, snapshot checks or atomic target advancement. Skipping `candidate` deliberately permits an untested candidate; keep disabled unless there is a documented emergency procedure and mandatory post-merge CI. Never give agents collaborator accounts.
 
@@ -253,7 +265,7 @@ An unresolved `push` or `pending` job holds its PR through backoff and exhaustio
 * **Repairs and conflicts:** The validated answers, run, attempts, cycle charge, expected commit and `push` job commit together before any push. The job retains the patch and commit date; protect job payloads and backups as repository data. At the exact old tip the worker rebuilds the same SHA, rechecks policy, protected paths and freshness, then uses the ordinary guarded push. At the intended tip it records success without pushing or running inference again. A third tip or missing branch requires inspection. The new head gets an independent review with the remaining budget, including after draft and reopen. A superseded proposal still counts as an attempt.
 * **Pending checks:** Reset clears the recorded check ID and schedules `pending`. Before sending the POST the worker commits `payload->>'External'` as the GitHub `external_id`. Only that execution can send it. Retries look for the exact pending `doov/review` in a complete latest list for the app and head. A missing, ambiguous or superseded result cannot start review or approve the PR. A list exceeding the 100-run page limit also stops recovery. Completion updates the recorded check by ID. Merge eligibility still requires that exact latest check to have succeeded.
 
-For a dead job, stop workers and inspect the PR, recorded snapshot, remote branch and check history. For a transient failure, requeue the same job as described below. GitHub does not enforce uniqueness of `external_id`. A crash between recording the ID and sending the POST may leave no check; requeueing a marked job only repeats lookup. If investigation confirms there is no outstanding check or request, retire that specific `pending` job as `done` and request a fresh `/doov retry SHA`. Never remove the dispatch marker to force another POST.
+For a dead job, stop workers and inspect the PR, recorded snapshot, remote branch and check history. For a transient failure, requeue the same job as described below. GitHub does not enforce uniqueness of `external_id`. A crash between recording the ID and sending the POST may leave no check; requeueing a marked job only repeats lookup. If investigation confirms there is no outstanding check or request, retire that specific `pending` job as `done` and request a fresh `/doov retry`. Never remove the dispatch marker to force another POST.
 
 ### Merge recovery
 

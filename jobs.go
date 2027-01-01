@@ -36,6 +36,7 @@ type Event struct {
 		PR     *struct{} `json:"pull_request"`
 	}
 	Comment struct {
+		ID   int64
 		Body string
 		User struct{ Login, Type string }
 	}
@@ -68,24 +69,27 @@ func (ev Event) route(kind string, p Policy) (string, int, Command) {
 			return "checks", 0, cmd
 		}
 	case "issue_comment":
-		if ev.Action != "created" || ev.Issue.PR == nil || ev.Sender.Type != "User" || ev.Comment.User.Type != "User" || ev.Comment.User.Login != ev.Sender.Login {
+		if ev.Action != "created" || ev.Issue.PR == nil || ev.Sender.Type != "User" || ev.Sender.Login == "" || ev.Comment.User.Type != "User" || ev.Comment.User.Login != ev.Sender.Login {
 			break
 		}
 		f := strings.Fields(ev.Comment.Body)
-		if len(f) < 3 || f[0] != "/doov" || !sha.MatchString(f[2]) {
+		if len(f) < 2 || f[0] != "/doov" {
 			break
 		}
-		cmd = Command{Actor: ev.Sender.Login, Action: f[1], Head: f[2]}
-		switch f[1] {
+		cmd = Command{Actor: ev.Sender.Login, Action: f[1]}
+		args := f[2:]
+		if len(args) > 0 && sha.MatchString(args[0]) {
+			cmd.Head, args = args[0], args[1:]
+		}
+		switch cmd.Action {
 		case "approve", "hotfix", "retry":
-			if len(f) != 3 {
-				break
+			if len(args) == 0 {
+				return "command", ev.Issue.Number, cmd
 			}
-			return "command", ev.Issue.Number, cmd
 		case "break-glass":
-			if len(f) >= 5 {
-				cmd.Skip = f[3]
-				cmd.Reason = strings.Join(f[4:], " ")
+			if len(args) >= 2 && (args[0] == "candidate" || args[0] == "prerequisites") {
+				cmd.Skip = args[0]
+				cmd.Reason = strings.Join(args[1:], " ")
 				return "command", ev.Issue.Number, cmd
 			}
 		}
@@ -117,6 +121,7 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	var lookupErr error
 	e = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		tag, e := tx.Exec(ctx, "insert into deliveries(id) values($1) on conflict do nothing", id)
 		if e != nil || tag.RowsAffected() == 0 {
@@ -142,23 +147,85 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) {
 			// Keep the key distinct from a poll already reading GitHub.
 			return enqueue(ctx, tx, repo, 0, kind, "wake", Payload{})
 		}
-		return enqueue(ctx, tx, repo, n, kind, id, Payload{Command: cmd})
+		if kind == "command" {
+			if ev.Comment.ID > 0 {
+				tag, e = tx.Exec(ctx, "insert into deliveries(id) values($1) on conflict do nothing", fmt.Sprintf("comment:%d", ev.Comment.ID))
+				if e != nil || tag.RowsAffected() == 0 {
+					return e
+				}
+			}
+			t := task{Context: ctx, Tx: tx, Job: Job{Repo: repo, N: n}, Policy: p, s: s}
+			a, e := t.load(n)
+			if e != nil {
+				return e
+			}
+			payload, err := t.bindCommand(cmd, a)
+			if err != nil {
+				// Consume this delivery on lookup failure: a redelivery
+				// must not bind the command to a later revision.
+				if !errors.Is(err, notFound) {
+					lookupErr = err
+				}
+				return nil
+			}
+			if payload.Snapshot.Num == 0 {
+				return nil
+			}
+			return enqueue(ctx, tx, repo, n, kind, id, payload)
+		}
+		return enqueue(ctx, tx, repo, n, kind, id, Payload{})
 	})
 	if e != nil {
 		log.Print(e)
 		w.WriteHeader(503)
 		return
 	}
+	if lookupErr != nil {
+		log.Printf("command snapshot %s#%d: %v", repo, n, lookupErr)
+		w.WriteHeader(503)
+		return
+	}
 	w.WriteHeader(202)
 }
 
+// Bind to the committed PR state in the same transaction as delivery dedupe.
+// Only commands that can start tracking a PR may use the GitHub fallback.
+func (t *task) bindCommand(c Command, a PR) (Payload, error) {
+	var review *commandReview
+	if a.Num != 0 {
+		review = &commandReview{Generation: a.Generation, CheckID: a.Check}
+	} else if c.Action == "retry" || c.Action == "hotfix" {
+		ctx, cancel := context.WithTimeout(t.Context, 5*time.Second)
+		defer cancel()
+		g, err := t.s.login(ctx, t.Repo)
+		if err != nil {
+			return Payload{}, err
+		}
+		a.Snapshot, err = g.current(ctx, t.N, t.Policy)
+		if err != nil {
+			return Payload{}, err
+		}
+	}
+	if !a.Ready || c.Head != "" && c.Head != a.Head || !t.commandAllowed(c, a) {
+		return Payload{}, nil
+	}
+	c.Head = a.Head
+	return Payload{Command: c, Snapshot: a.Snapshot, CommandReview: review}, nil
+}
+
+type commandReview struct {
+	Generation int64
+	CheckID    int64
+}
+
 type Payload struct {
-	Command  Command
-	Snapshot Snapshot
-	Answers  []Answer
-	Write    *candidateWrite `json:",omitempty"`
-	Push     *repairWrite    `json:",omitempty"`
-	External string          `json:",omitempty"`
+	Command       Command
+	Snapshot      Snapshot
+	CommandReview *commandReview `json:",omitempty"`
+	Answers       []Answer
+	Write         *candidateWrite `json:",omitempty"`
+	Push          *repairWrite    `json:",omitempty"`
+	External      string          `json:",omitempty"`
 }
 
 func enqueue(ctx context.Context, tx pgx.Tx, repo string, n int, kind, key string, p Payload) error {
@@ -401,7 +468,9 @@ func (t *task) run() error {
 		return t.writeRepair()
 	case "pending":
 		return t.pendingReview()
-	case "review", "verify", "repair", "conflict", "sync", "invalidate", "command":
+	case "command":
+		return t.command()
+	case "review", "verify", "repair", "conflict", "sync", "invalidate":
 	default:
 		return fmt.Errorf("unknown job kind %q", t.Kind)
 	}
@@ -442,22 +511,7 @@ func (t *task) run() error {
 		return t.reset(a, s)
 	}
 	if a.Snapshot != s || t.Kind == "sync" && (a.Status == "stale" || t.Live && a.Status == "review" && a.Check == 0) {
-		if e = t.reset(a, s); e != nil {
-			return e
-		}
-		if t.Kind != "command" {
-			return nil
-		}
-		a, e = t.load(t.N)
-		if e != nil {
-			return e
-		}
-	}
-	if !s.Ready || t.ID < a.Generation {
-		return nil
-	}
-	if t.Kind == "command" {
-		return t.command(a)
+		return t.reset(a, s)
 	}
 	return nil
 }

@@ -55,14 +55,37 @@ func TestCommand(t *testing.T) {
 	ev.Sender.Type = "User"
 	ev.Sender.Login = "alice"
 	ev.Comment.User = ev.Sender
-	ev.Comment.Body = "/doov break-glass " + head + " candidate"
-	if k, _, _ := ev.route("issue_comment", Policy{}); k != "" {
-		t.Fatal("missing reason")
+	ev.Issue.Number = 5
+	for _, action := range []string{"approve", "retry", "hotfix", "break-glass"} {
+		reason := ""
+		for _, gate := range []string{"candidate", "prerequisites"} {
+			if action == "break-glass" {
+				reason = " " + gate + " incident reason"
+			}
+			for _, explicit := range []string{"", " " + head} {
+				ev.Comment.Body = "/doov " + action + explicit + reason
+				k, n, c := ev.route("issue_comment", Policy{})
+				if k != "command" || n != 5 || c.Actor != "alice" || c.Action != action || c.Head != strings.TrimSpace(explicit) {
+					t.Fatal(ev.Comment.Body, k, n, c)
+				}
+				if reason != "" && (c.Skip != gate || c.Reason != "incident reason") {
+					t.Fatal(c)
+				}
+			}
+		}
 	}
-	ev.Comment.Body += " outage"
-	if k, _, c := ev.route("issue_comment", Policy{}); k != "command" || c.Head != head || c.Reason != "outage" {
-		t.Fatal(c)
+	for _, body := range []string{
+		"/doov approve " + head[:7], "/doov retry " + strings.ToUpper(head), "/doov hotfix " + head + "b",
+		"/doov approve " + head + " extra", "/doov break-glass " + head[:7] + " candidate incident",
+		"/doov break-glass " + head + " candidate", "/doov break-glass prerequisites ",
+		"/doov break-glass all incident reason", "/doov break-glass " + head + " all incident reason",
+	} {
+		ev.Comment.Body = body
+		if k, _, _ := ev.route("issue_comment", Policy{}); k != "" {
+			t.Fatal("accepted", body)
+		}
 	}
+	ev.Comment.Body = "/doov approve"
 	ev.Sender.Type = "Bot"
 	if k, _, _ := ev.route("issue_comment", Policy{}); k != "" {
 		t.Fatal("bot accepted")
@@ -376,6 +399,9 @@ func TestPostgres(t *testing.T) {
 	}
 	testAppJob(t, &s, j)
 	testTransitions(t, &s, j)
+	_, e = db.Exec(ctx, `insert into prs(repo,num,snapshot,status,check_id) values($1,8,$2,'HUMAN_NEEDED',42)`,
+		repo, Snapshot{8, head, base, "feat", "main", repo, true})
+	must(t, e)
 	for i, installation := range []int{999, 123, 123} {
 		body := fmt.Sprintf(`{"action":"created","installation":{"id":%d},"repository":{"full_name":"example/project"},"issue":{"number":8,"pull_request":{}},"sender":{"type":"User","login":"alice"},"comment":{"user":{"type":"User","login":"alice"},"body":"/doov approve %s"}}`, installation, head)
 		mac := hmac.New(sha256.New, s.secret)
@@ -394,6 +420,8 @@ func TestPostgres(t *testing.T) {
 	if n != 1 {
 		t.Fatal("wrong installation or replay accepted", n)
 	}
+	_, e = db.Exec(ctx, "delete from prs where repo=$1 and num=8", repo)
+	must(t, e)
 	tx, e := db.Begin(ctx)
 	must(t, e)
 	defer tx.Rollback(ctx)
@@ -549,6 +577,7 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 	pending()
 	must(t, x.status(snap, "OK"))
 	x.Command = Command{"alice", "break-glass", head, "candidate", "incident"}
+	x.Snapshot, x.CommandReview = snap, &commandReview{Generation: x.ID, CheckID: 42}
 	x.Kind = "command"
 	x.AllowSkip = []string{"candidate"}
 	must(t, x.run()) // write is insufficient
@@ -568,6 +597,7 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 		}
 	}
 	x.AllowSkip = []string{"candidate"}
+	latestID = 42
 	must(t, x.run())
 	a, e = x.load(8)
 	must(t, e)
