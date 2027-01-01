@@ -244,7 +244,7 @@ func (t *task) model(a PR) error {
 		if t.Err() != nil || errors.Is(e, runnerOffline) || t.Tries < 3 && t.s.Sandbox.enabled() {
 			return e
 		}
-		return t.human(a, "Inference unavailable")
+		return t.human(a, inferenceMessage(e))
 	}
 	if e = t.fresh(a.Snapshot); e != nil {
 		return e

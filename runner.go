@@ -92,6 +92,13 @@ func (c runnerClient) runnerRequest(ctx context.Context, path, model string, bod
 	if resp.StatusCode == 503 || resp.StatusCode == 429 {
 		return nil, runnerOffline
 	}
+	if path == "/run" && resp.StatusCode == 500 && resp.Header.Get("Doov-Policy") == c.runnerPolicy() &&
+		len(resp.Header.Values("Doov-Policy")) == 1 && len(resp.Header.Values("Doov-Failure")) == 1 {
+		code := inferenceFailure(resp.Header.Get("Doov-Failure"))
+		if inferenceMessages[code] != "" {
+			return nil, code
+		}
+	}
 	if resp.StatusCode != 200 || resp.Header.Get("Doov-Policy") != c.runnerPolicy() {
 		return nil, runnerFailure
 	}
@@ -135,10 +142,10 @@ func (c runnerClient) runRemote(ctx context.Context, model, prompt, src, base st
 	if err == runnerOffline && (e == nil || errors.Is(e, io.ErrClosedPipe) || errors.Is(e, context.Canceled)) {
 		return nil, err
 	}
-	if e != nil || err != nil {
+	if e != nil {
 		return nil, runnerFailure
 	}
-	return data, nil
+	return data, err
 }
 
 type runnerServer struct {
@@ -199,6 +206,10 @@ func (s *runnerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil || ctx.Err() != nil {
+		if code, ok := err.(inferenceFailure); ok && inferenceMessages[code] != "" {
+			w.Header().Set("Doov-Policy", policy)
+			w.Header().Set("Doov-Failure", string(code))
+		}
 		w.WriteHeader(500)
 		return
 	}
@@ -221,10 +232,22 @@ func (s *runnerServer) job(ctx context.Context, model string, body io.Reader) ([
 	if err != nil {
 		return nil, err
 	}
-	gateway, err := s.gateway(ctx, dir, model)
+	socket, err := s.gateway(ctx, dir, model)
 	if err != nil {
 		return nil, err
 	}
-	defer gateway.Close()
-	return s.docker.launch(ctx, dir, gateway.Path, model, prompt, &s.failed)
+	defer socket.Close()
+	data, err := s.docker.launch(ctx, dir, socket.Path, model, prompt, &s.failed)
+	if err == nil {
+		return data, nil
+	}
+	if socket.gateway != nil {
+		if code, _ := socket.gateway.failure.Load().(inferenceFailure); code != "" {
+			return nil, code
+		}
+	}
+	if err == workerOutput {
+		return nil, workerOutput
+	}
+	return nil, workerLaunch
 }

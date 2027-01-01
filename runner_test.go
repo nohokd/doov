@@ -180,6 +180,19 @@ func serveMock(t *testing.T) (runnerClient, *jobDocker, string) {
 	return c, d, bin
 }
 
+func mockProviderSocket(_ context.Context, dir, model string) (*providerSocket, error) {
+	g, err := newProviderGateway(model)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := os.MkdirTemp(dir, "job-")
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(sub, "provider.sock")
+	return &providerSocket{gateway: g, Path: path, Close: func() { os.RemoveAll(sub) }}, os.WriteFile(path, nil, 0600)
+}
+
 func startMockBroker(t *testing.T, grace time.Duration) (runnerClient, *jobDocker, string, context.CancelFunc) {
 	t.Helper()
 	d, bin := mockDocker(t)
@@ -196,17 +209,7 @@ func startMockBroker(t *testing.T, grace time.Duration) (runnerClient, *jobDocke
 		client.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
 		}
-		s.gateway = func(_ context.Context, dir, model string) (*providerSocket, error) {
-			if _, err := newProviderGateway(model); err != nil {
-				return nil, err
-			}
-			sub, err := os.MkdirTemp(dir, "job-")
-			if err != nil {
-				return nil, err
-			}
-			path := filepath.Join(sub, "provider.sock")
-			return &providerSocket{Path: path, Close: func() { os.RemoveAll(sub) }}, os.WriteFile(path, nil, 0600)
-		}
+		s.gateway = mockProviderSocket
 	}
 	must(t, err)
 	ctx, stop := context.WithCancel(t.Context())
@@ -245,9 +248,17 @@ func TestRunnerRequests(t *testing.T) {
 			t.Fatal("bad output")
 		}
 	}
-	for _, tc := range [][2]string{{"openai/gpt-6.3-astra#high", "prompt"}, {"opencode-go/other", "prompt"}, {goModel, "fail"}, {openModel, "leak"}} {
-		raw, err := c.runRemote(ctx, tc[0], tc[1], dir, dir)
-		if err != runnerFailure || len(raw) != 0 {
+	for _, tc := range []struct {
+		model, prompt string
+		want          error
+	}{
+		{"openai/gpt-6.3-astra#high", "prompt", runnerFailure},
+		{"opencode-go/other", "prompt", runnerFailure},
+		{goModel, "fail", workerLaunch},
+		{openModel, "leak", workerOutput},
+	} {
+		raw, err := c.runRemote(ctx, tc.model, tc.prompt, dir, dir)
+		if err != tc.want || len(raw) != 0 {
 			t.Fatal("unsafe result", tc)
 		}
 	}

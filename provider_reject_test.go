@@ -39,6 +39,9 @@ func TestGatewayReject(t *testing.T) {
 		if w.Code != tc.status {
 			t.Errorf("%s %s: %d", tc.method, tc.target, w.Code)
 		}
+		if g.failure.Load() != nil {
+			t.Fatal("local rejection attributed to provider")
+		}
 	}
 }
 

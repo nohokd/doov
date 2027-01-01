@@ -14,8 +14,9 @@ import (
 )
 
 type providerSocket struct {
-	Path  string
-	Close func()
+	gateway *providerGateway
+	Path    string
+	Close   func()
 }
 
 // parent must be private to the broker. Mount only the new socket directory.
@@ -78,5 +79,5 @@ func serveProviderGateway(ctx context.Context, parent string, g *providerGateway
 		_ = srv.Serve(ln)
 		closeJob()
 	}()
-	return &providerSocket{Path: path, Close: func() { stop(); closeJob() }}, nil
+	return &providerSocket{gateway: g, Path: path, Close: func() { stop(); closeJob() }}, nil
 }

@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -19,6 +21,8 @@ const maxProviderRequests = 128
 type providerGateway struct {
 	host, prefix, key string
 	model             string
+	session           string
+	failure           atomic.Value // inferenceFailure from the last completed upstream request
 	requests          atomic.Int64
 	transport         *http.Transport
 	slots             chan struct{}
@@ -36,6 +40,7 @@ func newProviderGateway(model string) (*providerGateway, error) {
 		g.host, g.prefix = "api.openai.com", "/v1"
 	case "opencode-go":
 		g.host, g.prefix = "opencode.ai", "/inference/go/openai/v1"
+		g.session = rand.Text()
 	default:
 		return nil, errors.New("unsupported inference provider")
 	}
@@ -81,6 +86,37 @@ func matchesModel(body []byte, model string) bool {
 		}
 	}
 	return found
+}
+
+func providerStatus(status int) inferenceFailure {
+	switch status {
+	case 400:
+		return providerRejected
+	case 401:
+		return providerAuth
+	case 403:
+		return providerForbidden
+	case 404:
+		return providerModel
+	case 429:
+		return providerRateLimit
+	case 408, 504:
+		return providerTimeout
+	default:
+		return providerService
+	}
+}
+
+func (g *providerGateway) transportFailure(err error) {
+	var e net.Error
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if errors.As(err, &e) && e.Timeout() {
+		g.failure.Store(providerTimeout)
+	} else {
+		g.failure.Store(providerService)
+	}
 }
 
 func (g *providerGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -136,14 +172,20 @@ func (g *providerGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("Authorization", "Bearer "+g.key)
 	req.Header.Set("Content-Type", "application/json")
+	if g.session != "" {
+		req.Header.Set("User-Agent", "Doov/1.0")
+		req.Header.Set("x-opencode-session", g.session)
+	}
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
+		g.transportFailure(err)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	// Provider diagnostics can quote credentials. Never relay errors or redirects.
 	if resp.StatusCode != http.StatusOK {
+		g.failure.Store(providerStatus(resp.StatusCode))
 		if resp.StatusCode >= 400 {
 			w.WriteHeader(resp.StatusCode)
 		} else {
@@ -162,9 +204,11 @@ func (g *providerGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.(http.Flusher).Flush()
 		}
 		if err == io.EOF {
+			g.failure.Store(inferenceFailure("")) // a retry may have recovered
 			return
 		}
 		if err != nil {
+			g.transportFailure(err)
 			panic(http.ErrAbortHandler)
 		}
 	}
