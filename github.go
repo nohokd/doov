@@ -133,10 +133,29 @@ func (g github) current(ctx context.Context, n int, p Policy) (Snapshot, error) 
 	if e != nil {
 		return Snapshot{}, e
 	}
-	if r.Number != n || !sha.MatchString(r.Head.SHA) || !sha.MatchString(r.Base.SHA) || r.Base.Repo.Full != g.repo || r.Draft == nil {
+	if r.Number != n || !sha.MatchString(r.Head.SHA) || r.Base.Repo.Full != g.repo || r.Draft == nil {
 		return Snapshot{}, errors.New("invalid PR response")
 	}
-	return Snapshot{n, r.Head.SHA, r.Base.SHA, r.Head.Ref, r.Base.Ref, r.Head.Repo.Full, r.State == "open" && !*r.Draft && r.Base.Ref == p.Target && !strings.HasPrefix(r.Head.Ref, "doov/")}, nil
+	s := Snapshot{n, r.Head.SHA, r.Base.SHA, r.Head.Ref, r.Base.Ref, r.Head.Repo.Full, r.State == "open" && !*r.Draft && r.Base.Ref == p.Target && !strings.HasPrefix(r.Head.Ref, "doov/")}
+	if !s.Ready {
+		return s, nil
+	}
+	if !validRef(p.Target) {
+		return Snapshot{}, errors.New("invalid target branch")
+	}
+	var ref struct {
+		Ref    string
+		Object struct{ Type, SHA string }
+	}
+	e = g.call(ctx, "GET", "/git/ref/heads/"+p.Target, nil, &ref)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	if ref.Ref != "refs/heads/"+p.Target || ref.Object.Type != "commit" || !sha.MatchString(ref.Object.SHA) || ref.Object.SHA == absent {
+		return Snapshot{}, errors.New("invalid target ref response")
+	}
+	s.Base = ref.Object.SHA
+	return s, nil
 }
 func (g github) authorized(ctx context.Context, user string) (bool, error) {
 	var r struct {

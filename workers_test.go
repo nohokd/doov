@@ -393,8 +393,8 @@ func TestPostgresModelExecution(t *testing.T) {
 		_, e = db.Exec(ctx, `insert into jobs(repo,num,kind,key,payload) values('org/r',$1,$2,$2,$3)`, n, k, Payload{Snapshot: p})
 		must(t, e)
 	}
-	// Disabled inference would normally escalate
-	// via a live check; the last read must veto publication and roll back.
+	// The late freshness read must discard the model attempt and defer
+	// reconciliation to an exclusive job.
 	old := client
 	var executions sync.WaitGroup
 	defer func() {
@@ -412,12 +412,15 @@ func TestPostgresModelExecution(t *testing.T) {
 		if r.URL.Path == "/app/installations/1/access_tokens" {
 			return reply(`{"token":"fixture"}`)
 		}
+		if r.URL.Path == "/repos/org/r/git/ref/heads/main" {
+			return reply(targetRef("main", base))
+		}
 		var n int
 		if _, err := fmt.Sscanf(r.URL.Path, "/repos/org/r/pulls/%d", &n); err != nil || n < 1 || n > 3 {
 			return nil, fmt.Errorf("unexpected GitHub operation %s", r.URL.Path)
 		}
 		calls[n]++
-		h, b := head, base
+		h := head
 		if n != 3 && calls[n] == 1 {
 			arrived <- n
 			select {
@@ -425,12 +428,10 @@ func TestPostgresModelExecution(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-		} else if n == 1 {
-			b = head
-		} else if n == 2 {
+		} else if n != 3 {
 			h = base
 		}
-		return reply(fmt.Sprintf(`{"number":%d,"state":"open","draft":false,"head":{"ref":"feature/%d","sha":%q,"repo":{"full_name":"org/r"}},"base":{"ref":"main","sha":%q,"repo":{"full_name":"org/r"}}}`, n, n, h, b))
+		return reply(fmt.Sprintf(`{"number":%d,"state":"open","draft":false,"head":{"ref":"feature/%d","sha":%q,"repo":{"full_name":"org/r"}},"base":{"ref":"main","sha":%q,"repo":{"full_name":"org/r"}}}`, n, n, h, base))
 	})}
 	results := make(chan error, 2)
 	for range 2 {
@@ -453,27 +454,17 @@ func TestPostgresModelExecution(t *testing.T) {
 	must(t, s.execute(ctx, j)) // must use stored stale payload, not the argument
 	close(release)
 	for range 2 {
-		if err := <-results; !errors.Is(err, stale) {
-			t.Fatal("accepted changed head or base", err)
-		}
+		must(t, <-results)
 	}
 	var runs int
 	must(t, db.QueryRow(ctx, "select count(*) from runs").Scan(&runs))
-	if runs != 0 || calls != [4]int{0, 2, 2, 1} {
+	if runs != 0 || calls != [4]int{0, 3, 3, 1} {
 		t.Fatal("stale result persisted or stale job ran", runs, calls)
 	}
-	// On retry drift is already visible. Neither model may reset the PR
-	// or mutate a shared candidate; only the exclusive sync can do so.
-	_, e = db.Exec(ctx, `insert into candidates(repo,target,state,members) values('org/r','main','testing','[{"Num":1}]');
-		update jobs set lease=now()-interval '1 minute' where state='running'`)
-	must(t, e)
-	j, e = s.take(ctx)
-	must(t, e)
-	must(t, s.execute(ctx, j))
-	var candidates, syncs int
-	must(t, db.QueryRow(ctx, `select (select count(*) from candidates where state='testing'),
-	 (select count(*) from jobs where kind='sync' and state='waiting')`).Scan(&candidates, &syncs))
-	if candidates != 1 || syncs != 1 {
-		t.Fatal("unsafe model reconciliation", candidates, syncs)
+	var endings, unchanged int
+	must(t, db.QueryRow(ctx, `select (select count(*) from jobs where kind='model-end' and state='waiting'),
+	 (select count(*) from prs where snapshot->>'Head'=$1)`, head).Scan(&endings, &unchanged))
+	if endings != 2 || unchanged != 3 {
+		t.Fatal("unsafe model reconciliation", endings, unchanged)
 	}
 }

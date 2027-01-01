@@ -43,9 +43,13 @@ func (t *task) fresh(s Snapshot) error {
 	if !s.Ready || s != now {
 		return stale
 	}
+	return t.noPendingInvalidation(s.Num)
+}
+
+func (t *task) noPendingInvalidation(n int) error {
 	if t.Tx != nil && t.Kind != "invalidate" {
 		var pending bool
-		if e = t.row(`select exists(select from jobs where repo=$1 and num=$2 and kind='invalidate' and state!='done' and id>coalesce((select generation from prs where repo=$1 and num=$2),0))`, t.Repo, s.Num).Scan(&pending); e != nil {
+		if e := t.row(`select exists(select from jobs where repo=$1 and num=$2 and kind='invalidate' and state!='done' and id>coalesce((select generation from prs where repo=$1 and num=$2),0))`, t.Repo, n).Scan(&pending); e != nil {
 			return e
 		}
 		if pending {

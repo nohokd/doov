@@ -226,6 +226,12 @@ type Payload struct {
 	Write         *candidateWrite `json:",omitempty"`
 	Push          *repairWrite    `json:",omitempty"`
 	External      string          `json:",omitempty"`
+	ModelEnd      *modelEnd       `json:",omitempty"`
+}
+
+type modelEnd struct {
+	Stage, Reason       string
+	Generation, CheckID int64
 }
 
 func enqueue(ctx context.Context, tx pgx.Tx, repo string, n int, kind, key string, p Payload) error {
@@ -285,8 +291,25 @@ const claim = `with active as materialized (
 ) update jobs set state='running',tries=tries+1,started_at=clock_timestamp(),
  lease=clock_timestamp()+$1*interval '1 second'
  where id=(select id from available) returning id,repo,num,kind,tries,started_at`
-const recoverJobs = `update jobs set state=case when tries>=3 then 'dead' else 'waiting' end,error='expired lease'
- where id in (select id from jobs where state='running' and (lease is null or lease<=statement_timestamp()) for update skip locked)`
+
+// Retire exhausted models and bind their exclusive successor in one statement.
+// The old job ID must belong to the current generation even if the snapshot
+// returned to the same head and base.
+const finishModels = `
+ insert into jobs(repo,num,kind,key,payload)
+ select j.repo,j.num,'model-end','model-end:'||j.id,
+   jsonb_build_object('Snapshot',p.snapshot,'ModelEnd',jsonb_build_object(
+     'Stage',j.kind,'Reason',j.error,'Generation',p.generation,'CheckID',p.check_id))
+ from retired j join prs p on p.repo=j.repo and p.num=j.num
+ where j.state='dead' and j.kind in ` + modelKinds + ` and p.status=j.kind
+   and j.id>=p.generation and j.payload->'Snapshot'=p.snapshot
+ on conflict do nothing`
+
+const recoverJobs = `with retired as (
+ update jobs set state=case when tries>=3 and kind<>'model-end' then 'dead' else 'waiting' end,error='expired lease'
+ where id in (select id from jobs where state='running' and (lease is null or lease<=statement_timestamp()) for update skip locked)
+ returning id,repo,num,kind,state,payload,'Review worker lease expired on the final attempt.' as error
+)` + finishModels
 
 // All replicas sharing the jobs table serialize admission, never execution.
 // READ COMMITTED takes a snapshot per statement: the lock MUST be acquired in
@@ -377,9 +400,17 @@ func (s *Service) interrupted(ctx context.Context, j Job, reason string, delay i
 }
 func (s *Service) retry(ctx context.Context, j Job, cause error) error {
 	// A successful queue poll resets tries, so also fence by claim time.
-	_, e := s.db.Exec(ctx, `update jobs set state=case when tries>=3 or $5 then 'dead' else 'waiting' end,
-	 due=now()+tries*interval '10 seconds',error=$3 where id=$1 and tries=$2 and started_at=$4 and state='running'`,
-		j.ID, j.Tries, cause.Error(), j.Started, errors.Is(cause, unexpectedRef))
+	reason := "Review work exhausted its technical retries."
+	var inference inferenceFailure
+	if errors.As(cause, &inference) {
+		reason = inferenceMessage(inference)
+	}
+	_, e := s.db.Exec(ctx, `with retired as (
+	 update jobs set state=case when kind<>'model-end' and (tries>=3 or $5) then 'dead' else 'waiting' end,
+	 due=now()+least(tries,3)*interval '10 seconds',error=$3
+	 where id=$1 and tries=$2 and started_at=$4 and state='running'
+	 returning id,repo,num,kind,state,payload,$6::text as error
+	)`+finishModels, j.ID, j.Tries, cause.Error(), j.Started, errors.Is(cause, unexpectedRef), reason)
 	return e
 }
 func (s *Service) execute(parent context.Context, j Job) error {
@@ -468,6 +499,8 @@ func (t *task) run() error {
 		return t.writeRepair()
 	case "pending":
 		return t.pendingReview()
+	case "model-end":
+		return t.finishModel()
 	case "command":
 		return t.command()
 	case "review", "verify", "repair", "conflict", "sync", "invalidate":
@@ -494,15 +527,36 @@ func (t *task) run() error {
 	}
 	switch t.Kind {
 	case "review", "verify", "repair", "conflict":
+		bound := a.Ready && a.Snapshot == t.Snapshot && t.ID >= a.Generation && a.Status == t.Kind
 		if a.Snapshot != s {
 			// Reset can invalidate a shared candidate. Defer it to an
 			// exclusive job even if this worker noticed the change first.
+			if bound {
+				return t.resyncModel(a)
+			}
 			return t.add("sync", s, nil)
 		}
-		if !s.Ready || s != t.Snapshot || t.ID < a.Generation || a.Status != t.Kind {
+		if !bound {
 			return nil
 		}
-		return t.model(a)
+		// A late freshness failure can come after writes to findings or
+		// runs. Roll those back before committing the exclusive resync.
+		e := pgx.BeginFunc(t.Context, t.Tx, func(tx pgx.Tx) error {
+			model := *t
+			model.Tx = tx
+			return model.model(a)
+		})
+		if !errors.Is(e, stale) {
+			return e
+		}
+		now, err := t.gh.current(t.Context, t.N, t.Policy)
+		if err != nil {
+			return err
+		}
+		if now == a.Snapshot {
+			return e // Git and GitHub still disagree; keep a runnable attempt.
+		}
+		return t.resyncModel(a)
 	}
 	if t.Kind == "invalidate" {
 		// Even a short draft/close followed by reopening the same SHA

@@ -306,6 +306,9 @@ func TestFresh(t *testing.T) {
 	defer func() { client = old }()
 	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		b := fmt.Sprintf(`{"number":1,"state":"open","draft":false,"head":{"ref":"feat","sha":%q,"repo":{"full_name":"org/r"}},"base":{"ref":"main","sha":%q,"repo":{"full_name":"org/r"}}}`, head, base)
+		if r.URL.Path == "/repos/org/r/git/ref/heads/main" {
+			b = targetRef("main", base)
+		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(b))}, nil
 	})}
 	x := task{Context: t.Context(), Policy: Policy{Target: "main"}, gh: github{repo: "org/r"}}
@@ -321,6 +324,44 @@ func TestFresh(t *testing.T) {
 		t.Fatal("head drift")
 	}
 }
+
+func TestCurrentTargetRef(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, response string
+		wantRead, wantReady    bool
+	}{
+		{"exact", "release/main", targetRef("release/main", head), true, true},
+		{"prefix", "release/main", targetRef("release/main-next", head), true, false},
+		{"tag", "release/main", strings.Replace(targetRef("release/main", head), `"commit"`, `"tag"`, 1), true, false},
+		{"uppercase", "release/main", targetRef("release/main", strings.Repeat("A", 40)), true, false},
+		{"short", "release/main", targetRef("release/main", head[:39]), true, false},
+		{"unrelated", "develop", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := client
+			t.Cleanup(func() { client = old })
+			read := false
+			client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				var body string
+				switch r.URL.Path {
+				case "/repos/org/r/pulls/1":
+					body = fmt.Sprintf(`{"number":1,"state":"open","draft":false,"head":{"ref":"feat","sha":%q,"repo":{"full_name":"fork/r"}},"base":{"ref":%q,"sha":%q,"repo":{"full_name":"org/r"}}}`, head, tc.target, base)
+				case "/repos/org/r/git/ref/heads/release/main":
+					read, body = true, tc.response
+				default:
+					t.Fatalf("unexpected request %s", r.URL.Path)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			s, err := (github{repo: "org/r"}).current(t.Context(), 1, Policy{Target: "release/main"})
+			if read != tc.wantRead || s.Ready != tc.wantReady || (err != nil) != (tc.wantRead && !tc.wantReady) ||
+				tc.wantReady && (s.Base != head || s.Source != "fork/r") {
+				t.Fatal("wrong snapshot resolution", s, read, err)
+			}
+		})
+	}
+}
+
 func postgres(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("DOOV_TEST_DATABASE_URL")
@@ -499,6 +540,9 @@ func TestPostgres(t *testing.T) {
 	currentBase := head
 	client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		b := fmt.Sprintf(`{"number":1,"state":"open","draft":false,"head":{"ref":"feat","sha":%q,"repo":{"full_name":%q}},"base":{"ref":"main","sha":%q,"repo":{"full_name":%q}}}`, head, repo, currentBase, repo)
+		if strings.HasSuffix(r.URL.Path, "/git/ref/heads/main") {
+			b = targetRef("main", currentBase)
+		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(b))}, nil
 	})}
 	const challenge = `{"Answers":[{"ID":"race","Path":"main.go","Line":1,"Reason":"mutex","Action":"challenge"}],"Patch":""}`
@@ -523,6 +567,10 @@ func TestPostgres(t *testing.T) {
 	}
 }
 
+func targetRef(branch, tip string) string {
+	return fmt.Sprintf(`{"ref":%q,"object":{"type":"commit","sha":%q}}`, "refs/heads/"+branch, tip)
+}
+
 func testTransitions(t *testing.T, s *Service, j Job) {
 	t.Helper()
 	ctx := t.Context()
@@ -539,6 +587,8 @@ func testTransitions(t *testing.T, s *Service, j Job) {
 			body = fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":%d,"name":"doov/review","status":"completed","conclusion":"success","app":{"id":42},"head_sha":%q}]}`, latestID, head)
 		case "/repos/example/project/pulls/8":
 			body = fmt.Sprintf(`{"number":8,"state":"open","draft":%t,"head":{"ref":"feat","sha":%q,"repo":{"full_name":"example/project"}},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example/project"}}}`, draft, head, base)
+		case "/repos/example/project/git/ref/heads/main":
+			body = targetRef("main", base)
 		case "/repos/example/project/collaborators/alice/permission":
 			body = fmt.Sprintf(`{"permission":%q}`, role)
 		case "/repos/example/project/check-runs/42":
@@ -679,6 +729,8 @@ func testAppJob(t *testing.T, s *Service, j Job) {
 			switch r.URL.Path {
 			case "/repos/example/project/pulls/2":
 				body = fmt.Sprintf(`{"number":2,"state":"open","draft":false,"head":{"ref":"feature/test","sha":%q,"repo":{"full_name":"example/project"}},"base":{"ref":"main","sha":%q,"repo":{"full_name":"example/project"}}}`, head, base)
+			case "/repos/example/project/git/ref/heads/main":
+				body = targetRef("main", base)
 			case "/repos/example/project/check-runs":
 				b, e := io.ReadAll(r.Body)
 				must(t, e)
