@@ -45,6 +45,26 @@ unsupported. Successful responses stream unchanged. Each job allows 128
 request attempts to supported endpoints, at most four concurrent and 8 MiB
 per request. These limits do not enforce a spending quota.
 
+For `opencode-go` only, the gateway sets `User-Agent: Doov/1.0` and
+`x-opencode-session` on both endpoints. It generates a random opaque ID once
+per job and reuses it for every request, including retries within that job.
+The gateway builds the headers itself and ignores guest credentials and
+session identifiers. OpenAI receives neither the Go session nor the Doov
+user agent.
+
+[OpenCode Go](https://opencode.ai/docs/go/) requires **Settings → Privacy →
+Regions → Global** for the DeepSeek V4.1 Flash and V4 Pro models. A workspace
+owner or admin can choose this if the expanded processing regions comply with
+your data policy. Doov never changes privacy settings or switches providers.
+
+On worker failure, the broker reports a fixed category for the last completed
+upstream request. A successful retry clears an earlier error. Local request
+rejections do not set a provider diagnosis. Without an upstream failure, the
+broker reports a worker execution or output failure. Only allowlisted
+`Doov-Failure` codes travel on private `/run` HTTP 500 responses; provider
+429 and 503 responses do not signal broker overload or disconnection.
+See [safe diagnostics](operations.md#unified-inference-diagnostics).
+
 To exercise the pinned CLI against a synthetic HTTPS streaming fixture, set
 `DOOV_TEST_OPENCODE` to its absolute binary path and run
 `go test -run TestNetworklessAgent -v .` on Linux with Python 3, `unshare`,

@@ -291,11 +291,11 @@ func (d *jobDocker) launch(ctx context.Context, dir, socket, model, prompt strin
 	}
 	text, _, err := events(out)
 	if err != nil {
-		return nil, runnerFailure
+		return nil, workerOutput
 	}
 	for _, env := range providerKeys {
 		if key := os.Getenv(env); key != "" && (bytes.Contains(out, []byte(key)) || strings.Contains(text, key)) {
-			return nil, runnerFailure
+			return nil, workerOutput
 		}
 	}
 	return out, nil

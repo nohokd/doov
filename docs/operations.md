@@ -86,6 +86,26 @@ Leave `sandbox` empty or omitted for advisory use without inference. Any `live: 
 
 **Coolify:** Use the [unified deployment guide](coolify.md). The digest, network, credential and stdin instructions here describe direct mode. The unified broker uses `sandbox.runner_socket` and keeps provider credentials outside the agent. The separate `compose.yaml` advisory profile lacks Docker control.
 
+### Unified inference diagnostics
+
+After the usual retries, use the review check's fixed failure category:
+
+| Category | Safe checks |
+| --- | --- |
+| Authentication (401) | Confirm the broker has a current key for the intended provider and workspace without displaying it. |
+| Forbidden (403) | Check subscription, model entitlement and workspace region policy. A 403 alone does not identify which restriction applied. |
+| Model unavailable (404) or rejected request (400) | Compare the configured model ID, variant and supported endpoint with the provider catalog and [gateway routes](provider-gateway.md). |
+| Rate limit (429) | Check quota and usage in the provider console. |
+| Provider service error or timeout | Check provider status and approved DNS/TLS connectivity. Keep egress restrictions in place. |
+| Worker launch, execution or output | Check broker health, pinned image and CLI compatibility with synthetic fixtures. |
+| Inference unavailable | No trusted category was available. Check broker readiness and policy agreement. |
+
+For DeepSeek V4.1 Flash and V4 Pro, [OpenCode Go](https://opencode.ai/docs/go/) requires **Global** under **Settings → Privacy → Regions**. This expands where workspace data can be processed. Only a workspace owner or admin should opt in after reviewing data policy. If that is unacceptable, leave the restriction in place. Doov does not change the setting or fall back automatically.
+
+Share only the category and attempt time when investigating. Keep keys, session IDs, URLs, prompts, provider bodies and raw worker logs out of checks and support reports.
+
+### Direct mode credentials
+
 **Legacy OpenAI only:** With both models on OpenAI, the existing `sandbox.image`, `sandbox.network` and `sandbox.key_file: /etc/doov/model/openai.key` layout remains supported with the rebuilt image. Omit `providers` and unset `OPENAI_API_KEY`. The worker reads the explicitly configured regular file (private mode `0400`, worker-owned under root-controlled directories, basename matching `[a-zA-Z0-9_-]+\.key`, optional single final LF). Replace the file between jobs to rotate. No symlinks, group/other permissions, implicit file lookup, mixing with provider settings or fallback from an invalid credential. To migrate, replace both legacy fields with `providers.openai.network` and set the runtime variable.
 
 **Handoff:** The worker sends the selected key as the first line of a pipe to Docker stdin, then the prompt. The agent container receives no secret in arguments, Docker environment metadata or mounts. Docker logging is disabled. `agent.sh` consumes the first line separately, writes only the prompt to private `task.txt` on tmpfs, and exports only the matching credential for OpenCode. Treat the worker, daemon and CLI runtime as trusted with that secret. Never mount host homes or pass GitHub, database, Docker or SSH credentials to the agent. The script sets the fresh directory as HOME and cwd, disables project config and Claude discovery, and calls, for example:
