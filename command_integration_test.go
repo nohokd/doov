@@ -31,6 +31,7 @@ func TestCommandWebhookWorker(t *testing.T) {
 		{name: "candidate", comment: "/doov break-glass candidate incident 123", before: "OK", after: "OK", skip: "candidate", reason: "incident 123", replay: true},
 		{name: "prerequisites", comment: "/doov break-glass prerequisites incident 321", before: "OK", after: "OK", skip: "prerequisites", reason: "incident 321"},
 		{name: "new_pr", comment: "/doov retry", untracked: true, after: "review"},
+		{name: "new_pr_target_moves", comment: "/doov retry", untracked: true, change: "base"},
 		{name: "new_pr_head", comment: "/doov retry", untracked: true, change: "head"},
 		{name: "new_pr_lookup_failure", comment: "/doov retry", untracked: true, change: "lookup", rejected: true, replay: true, response: 503},
 		{name: "new_pr_tracked_later", comment: "/doov retry", untracked: true, change: "track", after: "investigate"},
@@ -69,6 +70,10 @@ func TestCommandWebhookWorker(t *testing.T) {
 			}
 			snap := Snapshot{n, head, base, "feature", "main", repo, true}
 			remote := snap
+			reportedBase := base
+			if tc.name == "new_pr" {
+				reportedBase = head // Binding must use the target ref even on the first lookup.
+			}
 			currentCheck := int64(42)
 			seed := func(status string) {
 				_, err := db.Exec(ctx, "insert into repos values($1) on conflict do nothing", repo)
@@ -111,7 +116,9 @@ func TestCommandWebhookWorker(t *testing.T) {
 					}
 					return reply(object{"number": n, "state": "open", "draft": false,
 						"head": object{"sha": remote.Head, "ref": remote.Branch, "repo": object{"full_name": remote.Source}},
-						"base": object{"sha": remote.Base, "ref": remote.Target, "repo": object{"full_name": repo}}})
+						"base": object{"sha": reportedBase, "ref": remote.Target, "repo": object{"full_name": repo}}})
+				case "GET /repos/" + repo + "/git/ref/heads/main":
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(targetRef("main", remote.Base)))}, nil
 				case "GET /repos/" + repo + "/collaborators/alice/permission":
 					permission := "maintain"
 					if tc.change == "permission" {

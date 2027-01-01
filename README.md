@@ -131,6 +131,8 @@ Open PRs as drafts, then mark them ready. Doov reviews every new head. Maintaine
 
 Doov binds the PR revision when it receives the signed comment webhook. If the head, base, or tracked review changes before execution, post a new comment. You can still put the full lowercase 40-character head SHA after the command name, for example `/doov approve SHA` or `/doov break-glass SHA prerequisites incident reason`. Only humans with repository `maintain` or `admin` permission can act. See [commands and safety rules](docs/operations.md#review-and-commands) for the audit record.
 
+Doov uses the current target branch tip for reviews and command freshness. If the target or PR head changes during review, Doov discards the old result and resyncs. If model work exhausts its retries on the current revision, Doov records `HUMAN_NEEDED` and fails its pending review check in live mode. After resolving the technical issue, request a fresh `/doov retry`.
+
 ### Repository review guidance (optional)
 
 Add `REVIEW.md` at the repository root on the protected target branch to describe project conventions, expected tests and risks. Use a regular UTF-8 text file up to 16 KiB. For example: “Payment retries must reuse the original idempotency key. Check the timeout and duplicate-delivery tests.”

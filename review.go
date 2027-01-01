@@ -240,14 +240,20 @@ func (t *task) model(a PR) error {
 		return e
 	}
 	text, usage, e := t.infer(w, write, prompt)
-	if e != nil {
-		if t.Err() != nil || errors.Is(e, runnerOffline) || t.Tries < 3 && t.s.Sandbox.enabled() {
-			return e
-		}
-		return t.human(a, inferenceMessage(e))
+	if t.Err() != nil {
+		return t.Err()
 	}
-	if e = t.fresh(a.Snapshot); e != nil {
+	if errors.Is(e, runnerOffline) {
 		return e
+	}
+	if err := t.fresh(a.Snapshot); err != nil {
+		return err
+	}
+	if e != nil {
+		// Keep only the locally defined inference diagnostic.
+		var failure inferenceFailure
+		errors.As(e, &failure)
+		return failure
 	}
 	if write {
 		return t.respond(a, w, active, text, usage, conflict)
@@ -284,6 +290,68 @@ func (t *task) model(a PR) error {
 		return e
 	}
 	return t.add("repair", a.Snapshot, nil)
+}
+
+func (t *task) resyncModel(a PR) error {
+	return enqueue(t.Context, t.Tx, t.Repo, a.Num, "model-end", fmt.Sprint(t.ID), Payload{
+		Snapshot: a.Snapshot, ModelEnd: &modelEnd{Stage: a.Status, Generation: a.Generation, CheckID: a.Check},
+	})
+}
+
+func (t *task) finishModel() error {
+	a, e := t.load(t.N)
+	if e != nil {
+		return e
+	}
+	end := t.ModelEnd
+	if end == nil || !a.Ready || a.Snapshot != t.Snapshot || a.Status != end.Stage ||
+		a.Generation != end.Generation || a.Check != end.CheckID {
+		return nil
+	}
+	closeCheck := false
+	if end.Reason != "" && t.Live && a.Check > 0 {
+		var run checkRun
+		err := t.gh.call(t.Context, "GET", fmt.Sprintf("/check-runs/%d", a.Check), nil, &run)
+		if err != nil && !errors.Is(err, notFound) {
+			return err
+		}
+		closeCheck = err == nil && run.ID == a.Check && run.Name == "doov/review" &&
+			fmt.Sprint(run.App.ID) == t.s.app && run.Head == a.Head &&
+			(run.Status == "in_progress" && run.Conclusion == "" || run.Status == "completed" && run.Conclusion == "failure")
+	}
+	cur, e := t.gh.current(t.Context, a.Num, t.Policy)
+	if e != nil {
+		return e
+	}
+	if cur != a.Snapshot {
+		if end.Reason != "" && !closeCheck {
+			a.Check = 0 // Reset must not rewrite a check we couldn't confirm or one that succeeded.
+		}
+		return t.reset(a, cur)
+	}
+	if end.Reason == "" {
+		// The ref moved back while resync was waiting. Resume this stage.
+		return t.add(a.Status, a.Snapshot, nil)
+	}
+	if e = t.noPendingInvalidation(a.Num); e != nil {
+		return e
+	}
+	reason := end.Reason + "\n\nRun `/doov retry` after resolving the issue."
+	if closeCheck {
+		if e = t.complete(a.Head, a.Check, "HUMAN_NEEDED", reason); e != nil && !errors.Is(e, notFound) {
+			return e
+		}
+	}
+	if _, e = t.record(a.Snapshot, "escalation", object{"reason": reason}); e != nil {
+		return e
+	}
+	if e = t.status(a.Snapshot, "HUMAN_NEEDED"); e != nil {
+		return e
+	}
+	if t.Live {
+		return t.add("labels", a.Snapshot, nil)
+	}
+	return nil
 }
 func (t *task) canRepair(a PR) bool {
 	return t.Live && t.Repair && t.RepairPrefix != "" && strings.HasPrefix(a.Branch, t.RepairPrefix) && a.Cycles >= 0 && a.Cycles < 3 && a.Source == t.Repo && a.Branch != t.Target && validRef(a.Branch)

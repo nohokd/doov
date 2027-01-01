@@ -38,6 +38,11 @@ type localWorker struct {
 	closed                   bool
 	polls, pulls, deliveries int
 	requests                 atomic.Int32
+	frozenBase               string
+	readTarget               func(string) string
+	failCompletion           bool
+	completion               string
+	inferenceError           inferenceFailure
 }
 
 func newLocalWorker(t *testing.T, f *localGit) *localWorker {
@@ -86,13 +91,20 @@ func (x *localWorker) agent(w http.ResponseWriter, r *http.Request) {
 	if x.answer != nil && strings.HasPrefix(prompt, instructions+writer) {
 		model, role = x.Coding, writer
 	}
-	_, rest, _ := strings.Cut(prompt, "). Head: ")
+	before, rest, _ := strings.Cut(prompt, "). Head: ")
 	head, _, _ := strings.Cut(rest, ".\n")
+	base := gitOut(x.t, &x.bare, "rev-parse", "refs/heads/main")
 	if err != nil || r.Method != "POST" || r.Host != "runner" || r.URL.Path != "/run" ||
 		r.Header.Get("Doov-Policy") != x.runnerPolicy() || r.Header.Get("Doov-Model") != model ||
-		!strings.HasPrefix(prompt, instructions+role) || head != x.head && x.heads[head] == 0 || !strings.Contains(prompt, x.base) {
+		!strings.HasPrefix(prompt, instructions+role) || head != x.head && x.heads[head] == 0 || !strings.HasSuffix(before, "/base ("+base) {
 		x.t.Error("wrong runner request", err)
 		w.WriteHeader(400)
+		return
+	}
+	if x.inferenceError != "" {
+		w.Header().Set("Doov-Policy", x.runnerPolicy())
+		w.Header().Set("Doov-Failure", string(x.inferenceError))
+		http.Error(w, "private runner details", 500)
 		return
 	}
 	if x.answer != nil {
@@ -137,6 +149,7 @@ func (x *localWorker) github(r *http.Request) (*http.Response, error) {
 	var body struct {
 		checkRun
 		Labels []string
+		Output struct{ Summary string }
 	}
 	if r.Body != nil {
 		defer r.Body.Close()
@@ -154,8 +167,18 @@ func (x *localWorker) github(r *http.Request) (*http.Response, error) {
 		side := func(repo, ref, gitRef string) object {
 			return object{"repo": object{"full_name": repo}, "ref": ref, "sha": gitOut(t, &x.bare, "rev-parse", gitRef)}
 		}
+		base := side("org/r", "main", "refs/heads/main")
+		if x.frozenBase != "" {
+			base["sha"] = x.frozenBase
+		}
 		return reply(object{"number": 1, "state": state, "draft": false,
-			"head": side(x.source, x.branch, "refs/pull/1/head"), "base": side("org/r", "main", "refs/heads/main")})
+			"head": side(x.source, x.branch, "refs/pull/1/head"), "base": base})
+	case r.Method == "GET" && path == "/git/ref/heads/main":
+		tip := gitOut(t, &x.bare, "rev-parse", "refs/heads/main")
+		if x.readTarget != nil {
+			tip = x.readTarget(tip)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(targetRef("main", tip)))}, nil
 	case r.Method == "POST" && path == "/check-runs":
 		if body.Head != x.head || body.Status != "in_progress" || body.Name != "doov/review" || body.External == "" {
 			t.Fatal("unexpected pending review", body)
@@ -164,11 +187,17 @@ func (x *localWorker) github(r *http.Request) (*http.Response, error) {
 		x.review = body.checkRun
 		x.review.ID, x.review.App.ID = 100+int64(x.posts), 42
 		return reply(x.review)
+	case r.Method == "GET" && path == fmt.Sprintf("/check-runs/%d", x.review.ID):
+		return reply(x.review)
 	case r.Method == "PATCH" && path == fmt.Sprintf("/check-runs/%d", x.review.ID):
 		if x.review.ID == 0 || body.Name != x.review.Name || body.Status != "completed" {
 			t.Fatal("wrong review completion", body)
 		}
 		x.review.Status, x.review.Conclusion = body.Status, body.Conclusion
+		x.completion = body.Output.Summary
+		if x.failCompletion {
+			return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
 		return reply(x.review)
 	case r.Method == "DELETE" && strings.HasPrefix(path, "/issues/1/labels/doov:"):
 		if path == "/issues/1/labels/"+x.label {
@@ -196,9 +225,13 @@ func (x *localWorker) deliver(kind, action string) {
 	t := x.t
 	body := fmt.Sprintf(`{"action":%q,"number":1,"repository":{"full_name":"org/r"},"installation":{"id":1},"check_run":{"name":"integration"}}`, action)
 	if kind == "issue_comment" {
+		comment := action
+		if action == "created" {
+			comment = "/doov approve " + x.head
+		}
 		body = fmt.Sprintf(`{"action":"created","repository":{"full_name":"org/r"},"installation":{"id":1},
 			"issue":{"number":1,"pull_request":{}},"sender":{"login":"alice","type":"User"},
-			"comment":{"user":{"login":"alice","type":"User"},"body":"/doov approve %s"}}`, x.head)
+			"comment":{"user":{"login":"alice","type":"User"},"body":%q}}`, comment)
 	}
 	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
 	mac := hmac.New(sha256.New, x.secret)
